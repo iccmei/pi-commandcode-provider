@@ -4,7 +4,7 @@
  */
 
 import assert from "node:assert/strict"
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
@@ -16,18 +16,32 @@ import {
   mapFinishReason,
   messagesToCC,
   parseStreamEventLine,
+  pickCommandCodeApiKey,
+  withResolvedCommandCodeApiKey,
   projectSlugFromPath,
   textContent,
   toJsonSchema,
   toolsToJson,
 } from "../src/core.ts"
 import { redactCommandCodeErrorText } from "../src/overflow.ts"
+import { transcriptReadersFrom, withTranscriptPromptAndTools } from "../src/transcript.ts"
+import type { MessageLike } from "../src/types.ts"
 
 import { objectAt } from "./helpers.ts"
 
 describe("getApiKey()", () => {
-  it("uses COMMANDCODE_API_KEY from provided env", () => {
-    assert.equal(getApiKey({ env: { COMMANDCODE_API_KEY: "env-key" }, authPaths: [] }), "env-key")
+  it("uses the official API key env var before the legacy alias", () => {
+    assert.equal(
+      getApiKey({
+        env: { COMMAND_CODE_API_KEY: "official-key", COMMANDCODE_API_KEY: "legacy-key" },
+        authPaths: [],
+      }),
+      "official-key",
+    )
+    assert.equal(
+      getApiKey({ env: { COMMANDCODE_API_KEY: "legacy-key" }, authPaths: [] }),
+      "legacy-key",
+    )
   })
 
   it("reads apiKey, commandcode, pi OAuth, and official CLI credential fields", () => {
@@ -106,6 +120,75 @@ describe("error redaction", () => {
   })
 })
 
+describe("pickCommandCodeApiKey()", () => {
+  it("falls back to the host key for a placeholder registry value", () => {
+    assert.equal(pickCommandCodeApiKey("$COMMAND_CODE_API_KEY", "file-key"), "file-key")
+    assert.equal(pickCommandCodeApiKey("COMMAND_CODE_API_KEY", "file-key"), "file-key")
+    assert.equal(pickCommandCodeApiKey("$COMMANDCODE_API_KEY", "file-key"), "file-key")
+    assert.equal(pickCommandCodeApiKey("COMMANDCODE_API_KEY", "file-key"), "file-key")
+  })
+
+  it("returns undefined when only a placeholder is provided (no fallback)", () => {
+    assert.equal(pickCommandCodeApiKey("$COMMAND_CODE_API_KEY", undefined), undefined)
+    assert.equal(pickCommandCodeApiKey("$COMMANDCODE_API_KEY", undefined), undefined)
+  })
+
+  it("prefers a real registry key over the host fallback", () => {
+    assert.equal(pickCommandCodeApiKey("real-registry-key", "file-key"), "real-registry-key")
+  })
+
+  it("falls back to the host key when the registry has none", () => {
+    assert.equal(pickCommandCodeApiKey(undefined, "file-key"), "file-key")
+    assert.equal(pickCommandCodeApiKey(undefined, undefined), undefined)
+  })
+
+  it("falls back to the host key for empty or whitespace registry values", () => {
+    assert.equal(pickCommandCodeApiKey("", "file-key"), "file-key")
+    assert.equal(pickCommandCodeApiKey("   ", "file-key"), "file-key")
+    assert.equal(pickCommandCodeApiKey(" ", undefined), undefined)
+  })
+
+  it("trims a real registry key", () => {
+    assert.equal(pickCommandCodeApiKey("  real-registry-key  ", "file-key"), "real-registry-key")
+  })
+
+  it("never returns a placeholder as the host fallback", () => {
+    assert.equal(pickCommandCodeApiKey(undefined, "$COMMAND_CODE_API_KEY"), undefined)
+    assert.equal(pickCommandCodeApiKey("$COMMAND_CODE_API_KEY", "$COMMANDCODE_API_KEY"), undefined)
+    assert.equal(pickCommandCodeApiKey("COMMAND_CODE_API_KEY", "COMMANDCODE_API_KEY"), undefined)
+  })
+
+  it("omits a placeholder from registerProvider when no real key is configured", () => {
+    assert.equal(pickCommandCodeApiKey(undefined, undefined), undefined)
+    assert.equal(pickCommandCodeApiKey("$COMMAND_CODE_API_KEY", undefined), undefined)
+    assert.equal(pickCommandCodeApiKey("user_real-key", undefined), "user_real-key")
+  })
+})
+
+describe("withResolvedCommandCodeApiKey()", () => {
+  it("replaces a host placeholder with the configured key", () => {
+    assert.deepEqual(
+      withResolvedCommandCodeApiKey({ apiKey: "$COMMAND_CODE_API_KEY", extra: true }, "file-key"),
+      { apiKey: "file-key", extra: true },
+    )
+  })
+
+  it("drops a placeholder when no configured key exists", () => {
+    assert.deepEqual(
+      withResolvedCommandCodeApiKey({ apiKey: "$COMMAND_CODE_API_KEY" }, undefined),
+      {
+        apiKey: undefined,
+      },
+    )
+  })
+
+  it("keeps a real host key and injects a configured key when the host omitted one", () => {
+    const options = { apiKey: "host-key" }
+    assert.equal(withResolvedCommandCodeApiKey(options, "file-key"), options)
+    assert.deepEqual(withResolvedCommandCodeApiKey(undefined, "file-key"), { apiKey: "file-key" })
+  })
+})
+
 describe("projectSlugFromPath()", () => {
   it("matches the official CLI-style slug from an absolute working directory", () => {
     assert.equal(
@@ -117,7 +200,7 @@ describe("projectSlugFromPath()", () => {
 })
 
 describe("text-only image handling", () => {
-  it("rejects image content for models without image support", () => {
+  it("rejects direct image input for models without image support", () => {
     assert.throws(
       () =>
         assertTextOnlyMessages([
@@ -128,16 +211,17 @@ describe("text-only image handling", () => {
         ]),
       /does not support image content/i,
     )
-    assert.throws(
-      () =>
-        assertTextOnlyMessages([
-          {
-            role: "toolResult",
-            toolCallId: "c1",
-            content: [{ type: "image", data: "base64-data", mimeType: "image/png" }],
-          },
-        ]),
-      /does not support image content/i,
+  })
+
+  it("allows historical tool-result images to be omitted for text-only models", () => {
+    assert.doesNotThrow(() =>
+      assertTextOnlyMessages([
+        {
+          role: "toolResult",
+          toolCallId: "c1",
+          content: [{ type: "image", data: "base64-data", mimeType: "image/png" }],
+        },
+      ]),
     )
   })
 })
@@ -166,6 +250,12 @@ describe("textContent()", () => {
       }),
       "hello\nworld",
     )
+  })
+
+  it("normalizes malformed string and object content", () => {
+    assert.equal(textContent({ content: "raw result" }), "raw result")
+    assert.equal(textContent({ content: { ok: true } }), '{"ok":true}')
+    assert.equal(textContent({ content: null }), "")
   })
 
   it("handles empty or missing content", () => {
@@ -359,7 +449,7 @@ describe("toJsonSchema()", () => {
     if (!outputProperties || typeof outputProperties !== "object") {
       throw new Error("expected object properties")
     }
-    assert.ok(Object.prototype.hasOwnProperty.call(outputProperties, "__proto__"))
+    assert.ok(Object.hasOwn(outputProperties, "__proto__"))
     assert.deepEqual(Object.getOwnPropertyDescriptor(outputProperties, "__proto__")?.value, {
       type: "string",
     })
@@ -462,6 +552,136 @@ describe("toolsToJson()", () => {
   })
 })
 
+describe("toolsToJson() gemini schema dialect", () => {
+  const nullableTool = {
+    name: "memory_auto_improve",
+    description: "Memory maintenance",
+    parameters: {
+      type: "object",
+      properties: {
+        min_confidence: {
+          description: "Override the proposal confidence floor for this run.",
+          type: ["number", "null"],
+          format: "float",
+          default: null,
+        },
+        nested: {
+          type: "object",
+          properties: { flag: { type: ["boolean", "null"], default: null } },
+          required: ["flag"],
+        },
+        list: { type: "array", items: { type: ["string", "null"] } },
+        multi: { type: ["string", "number"] },
+      },
+      required: ["nested"],
+    },
+  }
+
+  it("collapses null-terminated type unions for google/gemini-* models", () => {
+    const original = structuredClone(nullableTool)
+    const [tool] = toolsToJson([nullableTool], "google/gemini-3.8-flash") as [
+      { input_schema: Record<string, unknown> },
+    ]
+    const properties = (tool.input_schema.properties ?? {}) as Record<string, unknown>
+    assert.deepEqual(properties.min_confidence, {
+      description: "Override the proposal confidence floor for this run.",
+      type: "number",
+      format: "float",
+      nullable: true,
+    })
+    assert.deepEqual((properties.nested as Record<string, unknown>).properties, {
+      flag: { type: "boolean", nullable: true },
+    })
+    assert.deepEqual(properties.list, { type: "array", items: { type: "string", nullable: true } })
+    assert.deepEqual(tool.input_schema.required, ["nested"])
+    assert.deepEqual((properties.nested as Record<string, unknown>).required, ["flag"])
+    assert.deepEqual(nullableTool, original)
+  })
+
+  it("preserves literal data instead of treating it as a schema", () => {
+    const literal = { type: ["string", "null"], default: null }
+    const parameters = {
+      type: "object",
+      const: literal,
+      enum: [literal],
+      default: literal,
+      examples: [literal],
+    }
+    const [tool] = toolsToJson(
+      [{ name: "literal", description: "Literal data", parameters }],
+      "google/gemini-3.8-flash",
+    ) as [{ input_schema: unknown }]
+    assert.deepEqual(tool.input_schema, parameters)
+  })
+
+  it("preserves special property names when normalizing nullable schemas", () => {
+    const properties = Object.fromEntries([["__proto__", { type: ["string", "null"] }]])
+    const [tool] = toolsToJson(
+      [
+        {
+          name: "special",
+          description: "Special keys",
+          parameters: {
+            type: "object",
+            properties,
+            required: ["__proto__"],
+          },
+        },
+      ],
+      "google/gemini-3.8-flash",
+    ) as [{ input_schema: unknown }]
+    assert.deepEqual(tool.input_schema, {
+      type: "object",
+      properties: Object.fromEntries([["__proto__", { type: "string", nullable: true }]]),
+      required: ["__proto__"],
+    })
+  })
+
+  it("normalizes definitions and composition while preserving boolean schemas", () => {
+    const [tool] = toolsToJson(
+      [
+        {
+          name: "composed",
+          description: "Composed schema",
+          parameters: {
+            type: "object",
+            $defs: { value: { type: ["null", "string"] } },
+            allOf: [{ properties: { value: { type: "string", nullable: true } } }],
+            additionalProperties: false,
+          },
+        },
+      ],
+      "google/gemini-3.8-flash",
+    ) as [{ input_schema: unknown }]
+    assert.deepEqual(tool.input_schema, {
+      type: "object",
+      $defs: { value: { type: "string", nullable: true } },
+      allOf: [{ properties: { value: { type: "string", nullable: true } } }],
+      additionalProperties: false,
+    })
+  })
+
+  it("keeps genuine multi-type unions untouched", () => {
+    const [tool] = toolsToJson([nullableTool], "google/gemini-3.8-flash") as [
+      { input_schema: Record<string, unknown> },
+    ]
+    const properties = (tool.input_schema.properties ?? {}) as Record<string, unknown>
+    assert.deepEqual(properties.multi, { type: ["string", "number"] })
+  })
+
+  it("keeps schemas verbatim for non-gemini models", () => {
+    const [tool] = toolsToJson([nullableTool], "gpt-5.4") as [
+      { input_schema: Record<string, unknown> },
+    ]
+    assert.deepEqual(tool.input_schema, toJsonSchema(nullableTool.parameters))
+  })
+
+  it("keeps schemas verbatim when no model id is given", () => {
+    const [tool] = toolsToJson([nullableTool]) as [{ input_schema: Record<string, unknown> }]
+    assert.deepEqual(tool.input_schema, toJsonSchema(nullableTool.parameters))
+  })
+})
+
 describe("messagesToCC()", () => {
   it("converts user, assistant, and tool result messages", () => {
     const result = messagesToCC([
@@ -493,11 +713,30 @@ describe("messagesToCC()", () => {
 
     assert.equal(objectAt(result, ["0", "role"]), "user")
     assert.equal(objectAt(result, ["1", "role"]), "assistant")
-    assert.equal(objectAt(result, ["1", "content", "0", "type"]), "text")
-    assert.equal(objectAt(result, ["1", "content", "1", "type"]), "tool-call")
-    assert.equal(objectAt(result, ["1", "content", "2"]), undefined)
+    assert.equal(objectAt(result, ["1", "content", "0", "type"]), "reasoning")
+    assert.equal(objectAt(result, ["1", "content", "0", "text"]), "I will read")
+    assert.equal(objectAt(result, ["1", "content", "1", "type"]), "text")
+    assert.equal(objectAt(result, ["1", "content", "2", "type"]), "tool-call")
+    assert.equal(objectAt(result, ["1", "content", "3"]), undefined)
     assert.equal(objectAt(result, ["2", "role"]), "tool")
     assert.equal(objectAt(result, ["2", "content", "0", "output", "value"]), "hello\nworld")
+  })
+
+  it("preserves malformed string tool results instead of sending empty output", () => {
+    const result = messagesToCC([
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "read",
+        content: "raw result",
+      },
+    ])
+
+    assert.equal(objectAt(result, ["1", "content", "0", "output", "value"]), "raw result")
   })
 
   it("serializes image inputs in the current Command Code wire format", () => {
@@ -527,6 +766,48 @@ describe("messagesToCC()", () => {
           ],
         },
       ],
+    )
+  })
+
+  it("omits tool-result images for text-only models while preserving their text", () => {
+    const result = messagesToCC([
+      { role: "user", content: "read image" },
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "read",
+        content: [
+          { type: "text", text: "image attached" },
+          { type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" },
+        ],
+      },
+    ])
+
+    assert.equal(objectAt(result, ["2", "content", "0", "output", "value"]), "image attached")
+    assert.equal(objectAt(result, ["3"]), undefined)
+  })
+
+  it("describes an omitted image-only tool result for text-only models", () => {
+    const result = messagesToCC([
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "read", arguments: {} }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "read",
+        content: [{ type: "image", data: "aGVsbG8=", mimeType: "image/jpeg" }],
+      },
+    ])
+
+    assert.equal(
+      objectAt(result, ["1", "content", "0", "output", "value"]),
+      "[Image omitted: model does not support images]",
     )
   })
 
@@ -565,7 +846,105 @@ describe("messagesToCC()", () => {
     })
   })
 
-  it("drops previous assistant reasoning while preserving text and tool calls", () => {
+  it("batches consecutive tool-result images after all tool results instead of interleaving user messages", () => {
+    const result = messagesToCC(
+      [
+        { role: "user", content: "read two images" },
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "c1", name: "read", arguments: { path: "a.png" } },
+            { type: "toolCall", id: "c2", name: "read", arguments: { path: "b.png" } },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "c1",
+          toolName: "read",
+          content: [
+            { type: "text", text: "image a" },
+            { type: "image", data: "YWFh", mimeType: "image/png" },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "c2",
+          toolName: "read",
+          content: [
+            { type: "text", text: "image b" },
+            { type: "image", data: "YmJi", mimeType: "image/png" },
+          ],
+        },
+      ],
+      { allowImages: true },
+    )
+
+    assert.equal(objectAt(result, ["2", "role"]), "tool")
+    assert.equal(objectAt(result, ["2", "content", "0", "toolCallId"]), "c1")
+    assert.equal(objectAt(result, ["3", "role"]), "tool")
+    assert.equal(objectAt(result, ["3", "content", "0", "toolCallId"]), "c2")
+    assert.deepEqual(objectAt(result, ["4"]), {
+      role: "user",
+      content: [
+        {
+          type: "image",
+          image: "data:image/png;base64,YWFh",
+          mimeType: "image/png",
+        },
+        {
+          type: "image",
+          image: "data:image/png;base64,YmJi",
+          mimeType: "image/png",
+        },
+      ],
+    })
+  })
+
+  it("keeps mixed image, text, and error tool results before hoisted images", () => {
+    const result = messagesToCC(
+      [
+        {
+          role: "assistant",
+          content: [
+            { type: "toolCall", id: "a", name: "read", arguments: {} },
+            { type: "toolCall", id: "b", name: "read", arguments: {} },
+            { type: "toolCall", id: "c", name: "read", arguments: {} },
+          ],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "a",
+          toolName: "read",
+          content: [{ type: "image", data: "YQ==", mimeType: "image/png" }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "b",
+          toolName: "read",
+          content: [{ type: "text", text: "plain result" }],
+        },
+        {
+          role: "toolResult",
+          toolCallId: "c",
+          toolName: "read",
+          isError: true,
+          content: [{ type: "text", text: "failed" }],
+        },
+      ],
+      { allowImages: true },
+    )
+    assert.deepEqual(
+      result.map((entry) => objectAt(entry, ["role"])),
+      ["assistant", "tool", "tool", "tool", "user"],
+    )
+    assert.deepEqual(objectAt(result, ["3", "content", "0", "output"]), {
+      type: "error-text",
+      value: "failed",
+    })
+    assert.equal(objectAt(result, ["2", "content", "0", "output", "value"]), "plain result")
+  })
+
+  it("replays previous assistant reasoning while preserving text and tool calls", () => {
     const result = messagesToCC([
       { role: "user", content: "first question" },
       {
@@ -580,12 +959,18 @@ describe("messagesToCC()", () => {
 
     assert.deepEqual(result, [
       { role: "user", content: "first question" },
-      { role: "assistant", content: [{ type: "text", text: "first answer" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "private reasoning from turn one" },
+          { type: "text", text: "first answer" },
+        ],
+      },
       { role: "user", content: "follow-up question" },
     ])
   })
 
-  it("omits assistant turns that contain only previous reasoning", () => {
+  it("keeps assistant turns that contain only previous reasoning", () => {
     const result = messagesToCC([
       { role: "user", content: "first question" },
       {
@@ -597,11 +982,26 @@ describe("messagesToCC()", () => {
 
     assert.deepEqual(result, [
       { role: "user", content: "first question" },
+      {
+        role: "assistant",
+        content: [{ type: "reasoning", text: "private reasoning" }],
+      },
       { role: "user", content: "follow-up question" },
     ])
   })
 
-  it("drops orphaned tool calls that have no matching tool result", () => {
+  it("replays cumulative reasoning for text-only assistant turns in a tool-enabled session (#146 fixtures)", () => {
+    const session = JSON.parse(
+      readFileSync(new URL("./fixtures/issue-146-session.json", import.meta.url), "utf8"),
+    ) as { messages: Parameters<typeof messagesToCC>[0] }
+    const expected = JSON.parse(
+      readFileSync(new URL("./fixtures/issue-146-generate-turn3.json", import.meta.url), "utf8"),
+    ) as { messages: ReturnType<typeof messagesToCC> }
+
+    assert.deepEqual(messagesToCC(session.messages), expected.messages)
+  })
+
+  it("synthesizes missing results for orphaned tool calls", () => {
     const result = messagesToCC([
       { role: "user", content: "edit a file" },
       {
@@ -620,11 +1020,244 @@ describe("messagesToCC()", () => {
 
     assert.equal(objectAt(result, ["1", "role"]), "assistant")
     assert.equal(objectAt(result, ["1", "content", "0", "type"]), "text")
-    assert.equal(objectAt(result, ["1", "content", "1"]), undefined)
+    assert.equal(objectAt(result, ["1", "content", "1", "type"]), "tool-call")
+    assert.equal(objectAt(result, ["2", "role"]), "tool")
+    assert.match(
+      String(objectAt(result, ["2", "content", "0", "output", "value"])),
+      /did not complete/,
+    )
+  })
+
+  it("shortens compound tool-call ids to the generate wire limit without breaking pairs", () => {
+    const compound = `call_${"a".repeat(32)}|fc_${"b".repeat(32)}`
+    assert.equal(compound.length, 73)
+
+    const result = messagesToCC([
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: compound, name: "bash", arguments: { command: "ls" } }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: compound,
+        toolName: "bash",
+        content: [{ type: "text", text: "ok" }],
+      },
+    ])
+
+    const wireCall = objectAt(result, ["0", "content", "0", "toolCallId"])
+    assert.equal(typeof wireCall, "string")
+    assert.ok((wireCall as string).length <= 64)
+    assert.notEqual(wireCall, compound)
+    assert.equal(objectAt(result, ["1", "content", "0", "toolCallId"]), wireCall)
+  })
+
+  it("leaves short tool-call ids unchanged", () => {
+    const result = messagesToCC([
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: "c1", name: "bash", arguments: {} }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "bash",
+        content: [{ type: "text", text: "ok" }],
+      },
+    ])
+
+    assert.equal(objectAt(result, ["0", "content", "0", "toolCallId"]), "c1")
+    assert.equal(objectAt(result, ["1", "content", "0", "toolCallId"]), "c1")
+  })
+
+  for (const longFirst of [true, false]) {
+    it(`preserves a colliding short id when the ${longFirst ? "long" : "short"} id comes first`, () => {
+      const longId = `call_${"a".repeat(32)}|fc_${"b".repeat(32)}`
+      const standalone = messagesToCC([
+        {
+          role: "assistant",
+          content: [{ type: "toolCall", id: longId, name: "bash", arguments: {} }],
+        },
+      ])
+      const shortId = String(objectAt(standalone, ["0", "content", "0", "toolCallId"]))
+      assert.equal(shortId.length, 64)
+      const ids = longFirst ? [longId, shortId] : [shortId, longId]
+      const result = messagesToCC([
+        {
+          role: "assistant",
+          content: ids.map((id) => ({ type: "toolCall", id, name: "bash", arguments: {} })),
+        },
+        ...ids.map((id) => ({
+          role: "toolResult",
+          toolCallId: id,
+          toolName: "bash",
+          content: [{ type: "text", text: "ok" }],
+        })),
+      ])
+
+      const wireIds = ids.map((_, index) =>
+        String(objectAt(result, ["0", "content", String(index), "toolCallId"])),
+      )
+      assert.equal(wireIds[ids.indexOf(shortId)], shortId)
+      assert.equal(new Set(wireIds).size, ids.length)
+      for (const [index, wireId] of wireIds.entries()) {
+        assert.ok(wireId.length <= 64)
+        assert.equal(objectAt(result, [String(index + 1), "content", "0", "toolCallId"]), wireId)
+      }
+    })
+  }
+
+  it("keeps distinct overlong tool-call ids distinct on the generate wire", () => {
+    const first = `call_${"a".repeat(32)}|fc_${"b".repeat(32)}`
+    const second = `call_${"a".repeat(31)}c|fc_${"b".repeat(32)}`
+    const result = messagesToCC([
+      {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: first, name: "bash", arguments: {} },
+          { type: "toolCall", id: second, name: "bash", arguments: {} },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: first,
+        toolName: "bash",
+        content: [{ type: "text", text: "one" }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: second,
+        toolName: "bash",
+        content: [{ type: "text", text: "two" }],
+      },
+    ])
+
+    const wireFirst = objectAt(result, ["0", "content", "0", "toolCallId"])
+    const wireSecond = objectAt(result, ["0", "content", "1", "toolCallId"])
+    assert.ok((wireFirst as string).length <= 64)
+    assert.ok((wireSecond as string).length <= 64)
+    assert.notEqual(wireFirst, wireSecond)
+    assert.equal(objectAt(result, ["1", "content", "0", "toolCallId"]), wireFirst)
+    assert.equal(objectAt(result, ["2", "content", "0", "toolCallId"]), wireSecond)
+  })
+
+  it("maps synthesized missing results with the shortened tool-call id", () => {
+    const compound = `call_${"a".repeat(32)}|fc_${"b".repeat(32)}`
+    const result = messagesToCC([
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: compound, name: "edit", arguments: { path: "x" } }],
+      },
+    ])
+
+    const wireCall = objectAt(result, ["0", "content", "0", "toolCallId"])
+    assert.ok((wireCall as string).length <= 64)
+    assert.equal(objectAt(result, ["1", "content", "0", "toolCallId"]), wireCall)
+  })
+
+  it("shortens the same tool-call id deterministically", () => {
+    const compound = `call_${"a".repeat(32)}|fc_${"b".repeat(32)}`
+    const messages: MessageLike[] = [
+      {
+        role: "assistant",
+        content: [{ type: "toolCall", id: compound, name: "bash", arguments: {} }],
+      },
+      {
+        role: "toolResult",
+        toolCallId: compound,
+        toolName: "bash",
+        content: [{ type: "text", text: "ok" }],
+      },
+    ]
+
+    assert.deepEqual(messagesToCC(messages), messagesToCC(messages))
   })
 
   it("handles empty conversations", () => {
     assert.deepEqual(messagesToCC([]), [])
+  })
+
+  it("keeps developer messages instead of dropping them", () => {
+    const result = messagesToCC([
+      { role: "user", content: "start" },
+      { role: "developer", content: "mid-conversation steering note" },
+    ])
+
+    assert.deepEqual(result, [
+      { role: "user", content: "start" },
+      { role: "user", content: "mid-conversation steering note" },
+    ])
+  })
+
+  it("converts developer text parts with the same shape as user content", () => {
+    const result = messagesToCC([
+      {
+        role: "developer",
+        content: [{ type: "text", text: "reminder one" }],
+      },
+    ])
+
+    assert.deepEqual(result, [
+      {
+        role: "user",
+        content: [{ type: "text", text: "reminder one" }],
+      },
+    ])
+  })
+
+  it("preserves advisory XML verbatim in the serialized request messages", () => {
+    const advisory =
+      '<advisory severity="blocker" guidance="weigh, don\'t blindly obey">\nStop and correct the benchmark.\n</advisory>'
+    const serialized = JSON.stringify(messagesToCC([{ role: "developer", content: advisory }]))
+
+    assert.deepEqual(JSON.parse(serialized), [{ role: "user", content: advisory }])
+  })
+
+  it("keeps developer advisories in chronological position without hoisting", () => {
+    const advisory =
+      '<advisory severity="blocker" guidance="weigh, don\'t blindly obey">\nStop and correct the benchmark.\n</advisory>'
+    const result = messagesToCC([
+      { role: "user", content: "run the benchmark" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "running it" },
+          { type: "toolCall", id: "c1", name: "bash", arguments: { command: "bench" } },
+        ],
+      },
+      {
+        role: "toolResult",
+        toolCallId: "c1",
+        toolName: "bash",
+        content: [{ type: "text", text: "benchmark output" }],
+      },
+      { role: "developer", content: advisory },
+      { role: "user", content: "continue" },
+    ])
+
+    assert.deepEqual(result, [
+      { role: "user", content: "run the benchmark" },
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: "running it" },
+          { type: "tool-call", toolCallId: "c1", toolName: "bash", input: { command: "bench" } },
+        ],
+      },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "c1",
+            toolName: "bash",
+            output: { type: "text", value: "benchmark output" },
+          },
+        ],
+      },
+      { role: "user", content: advisory },
+      { role: "user", content: "continue" },
+    ])
   })
 })
 
@@ -654,5 +1287,79 @@ describe("mapFinishReason()", () => {
     assert.equal(mapFinishReason("tool-calls"), "toolUse")
     assert.equal(mapFinishReason("max_tokens"), "length")
     assert.equal(mapFinishReason("max_output_tokens"), "length")
+  })
+})
+
+describe("transcript prompt and tools", () => {
+  const readTool = { name: "read", description: "Read a file", parameters: { type: "object" } }
+  const bashTool = { name: "bash", description: "Run a command", parameters: { type: "object" } }
+  const transcript: MessageLike[] = [
+    { role: "system", content: "You are pi." },
+    { role: "user", content: "read package.json" },
+  ]
+  // Stand-ins for pi-ai's exports; pi's own replay semantics are covered by
+  // the real-pi generate fallback test in tests/test-pi-local.mjs.
+  const piAiModule = {
+    getCurrentTools: (messages: readonly MessageLike[]) =>
+      messages.some((message) => message.role === "system") ? [readTool, bashTool] : [],
+    getCurrentSystemPrompt: (messages: readonly MessageLike[]) =>
+      messages
+        .filter((message) => message.role === "system")
+        .map((message) => message.content)
+        .join("\n"),
+  }
+
+  it("resolves no readers from a pi-ai module without them, as bundled in Oh My Pi", () => {
+    assert.equal(transcriptReadersFrom({ getCurrentTools: piAiModule.getCurrentTools }), undefined)
+    assert.equal(transcriptReadersFrom({}), undefined)
+  })
+
+  it("fills the prompt and tools from a pi 0.86+ transcript context", () => {
+    const resolved = withTranscriptPromptAndTools(
+      { messages: transcript },
+      transcriptReadersFrom(piAiModule),
+    )
+
+    assert.equal(resolved.systemPrompt, "You are pi.")
+    assert.deepEqual(resolved.tools, [readTool, bashTool])
+    assert.equal(resolved.messages, transcript)
+  })
+
+  it("keeps the flat fields that legacy hosts still pass", () => {
+    const legacy = {
+      systemPrompt: "legacy prompt",
+      messages: transcript,
+      tools: [bashTool],
+    }
+    assert.equal(withTranscriptPromptAndTools(legacy, transcriptReadersFrom(piAiModule)), legacy)
+
+    const promptOnly = { systemPrompt: "legacy prompt", messages: transcript }
+    assert.equal(
+      withTranscriptPromptAndTools(promptOnly, transcriptReadersFrom(piAiModule)),
+      promptOnly,
+    )
+  })
+
+  it("leaves the context unchanged when the host has no readers", () => {
+    const context = { messages: transcript }
+    assert.equal(withTranscriptPromptAndTools(context, undefined), context)
+  })
+
+  it("ignores malformed reader output", () => {
+    const readers = transcriptReadersFrom({
+      getCurrentTools: () => [readTool, { description: "no name" }, "bash"],
+      getCurrentSystemPrompt: () => undefined,
+    })
+    const resolved = withTranscriptPromptAndTools({ messages: transcript }, readers)
+
+    assert.equal(resolved.systemPrompt, "")
+    assert.deepEqual(resolved.tools, [readTool])
+    assert.deepEqual(
+      withTranscriptPromptAndTools(
+        { messages: transcript },
+        transcriptReadersFrom({ getCurrentTools: () => null, getCurrentSystemPrompt: () => "" }),
+      ).tools,
+      [],
+    )
   })
 })

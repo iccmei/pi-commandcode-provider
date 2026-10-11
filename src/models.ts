@@ -1,109 +1,78 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises"
-import { dirname } from "node:path"
+import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises"
+import { basename, dirname, join } from "node:path"
+
+import { MODEL_EFFORT_OVERRIDES } from "./commandcode-catalog-overrides.ts"
+import {
+  MODEL_EFFORTS as CATALOG_MODEL_EFFORTS,
+  MODEL_INPUT_MODALITIES,
+  MODEL_MAX_OUTPUT_TOKENS,
+  MODEL_REASONING,
+  type CommandCodeInputType,
+  type CommandCodeReasoningEffort,
+} from "./commandcode-catalog.ts"
+
+/** Upstream CLI efforts with the manual overrides merged over them. */
+export const MODEL_EFFORTS: Readonly<Record<string, readonly CommandCodeReasoningEffort[]>> = {
+  ...CATALOG_MODEL_EFFORTS,
+  ...MODEL_EFFORT_OVERRIDES,
+}
+
+export { MODEL_INPUT_MODALITIES, MODEL_MAX_OUTPUT_TOKENS, MODEL_REASONING }
+export type { CommandCodeInputType }
 
 export const DEFAULT_PROVIDER_API_BASE = "https://api.commandcode.ai/provider/v1"
 export const DEFAULT_MODELS_URL = `${DEFAULT_PROVIDER_API_BASE}/models`
 export const DEFAULT_MODELS_TIMEOUT_MS = 10_000
 
 const DEFAULT_MAX_OUTPUT_TOKENS = 65_536
-const MODEL_CACHE_VERSION = 1
-
-export type CommandCodeApi = "openai-completions" | "anthropic-messages"
-export type CommandCodeInputType = "text" | "image"
+const MODEL_CACHE_VERSION = 2
 
 /**
- * Model input modalities from the command-code@1.15.1 bundled catalog.
- * Models omitted here remain text-only so newly discovered IDs never claim
- * image support without upstream evidence.
+ * Provider API route serving a model over the OpenAI Responses wire. The
+ * models list advertises, per model, the routes that answer it.
  */
-export const MODEL_INPUT_MODALITIES: Readonly<Record<string, readonly CommandCodeInputType[]>> = {
-  "MiniMaxAI/MiniMax-M3": ["text", "image"],
-  "Qwen/Qwen3.6-Plus": ["text", "image"],
-  "Qwen/Qwen3.7-Flash": ["text", "image"],
-  "Qwen/Qwen3.7-Plus": ["text", "image"],
-  "Qwen/Qwen3.8-Max": ["text", "image"],
-  "claude-fable-5": ["text", "image"],
-  "claude-haiku-4-5-20251001": ["text", "image"],
-  "claude-opus-4-7": ["text", "image"],
-  "claude-opus-4-8": ["text", "image"],
-  "claude-opus-5": ["text", "image"],
-  "claude-sonnet-4-6": ["text", "image"],
-  "claude-sonnet-5": ["text", "image"],
-  "google/gemini-3.1-flash-lite": ["text", "image"],
-  "google/gemini-3.5-flash": ["text", "image"],
-  "google/gemini-3.5-flash-lite": ["text", "image"],
-  "google/gemini-3.6-flash": ["text", "image"],
-  "gpt-5.3-codex": ["text", "image"],
-  "gpt-5.4": ["text", "image"],
-  "gpt-5.4-mini": ["text", "image"],
-  "gpt-5.5": ["text", "image"],
-  "gpt-5.6-luna": ["text", "image"],
-  "gpt-5.6-sol": ["text", "image"],
-  "gpt-5.6-terra": ["text", "image"],
-  "meta/muse-spark-1.1": ["text", "image"],
-  "meta/muse-spark-1.2": ["text", "image"],
-  "meta/muse-spark-1.2-contributor": ["text", "image"],
-  "moonshotai/Kimi-K2.5": ["text", "image"],
-  "moonshotai/Kimi-K2.6": ["text", "image"],
-  "moonshotai/Kimi-K2.7-Code": ["text", "image"],
-  "moonshotai/Kimi-K2.7-Code-Highspeed": ["text", "image"],
-  "moonshotai/Kimi-K3": ["text", "image"],
-  "sakana/fugu-ultra": ["text", "image"],
-  "stepfun/Step-3.7-Flash": ["text", "image"],
-  "thinkingmachines/inkling": ["text", "image"],
-  "thinkingmachines/inkling-small": ["text", "image"],
-  "xai/grok-4.5": ["text", "image"],
-  "xiaomi/mimo-v2.5": ["text", "image"],
+const RESPONSES_ENDPOINT = "/responses"
+
+export type CommandCodeApi = "openai-completions" | "openai-responses" | "anthropic-messages"
+
+const COMMAND_CODE_APIS: readonly string[] = [
+  "openai-completions",
+  "openai-responses",
+  "anthropic-messages",
+]
+
+function isCommandCodeApi(value: unknown): value is CommandCodeApi {
+  return typeof value === "string" && COMMAND_CODE_APIS.includes(value)
 }
 
 const TEXT_INPUT_ONLY = ["text"] as const
 
-export function inputModalitiesForModel(modelId: string): readonly CommandCodeInputType[] {
+/**
+ * Input modalities for a model.
+ *
+ * The generated catalog is a snapshot of one Command Code CLI release, so a
+ * model published afterwards is absent and silently degrades to text-only.
+ * The host's resolved `model.input` is authoritative when present: it already
+ * carries `models.yml`/`models.json` overrides and is what decides whether the
+ * user can attach an image at all.
+ */
+export function inputModalitiesForModel(
+  modelId: string,
+  hostInput?: readonly string[],
+): readonly CommandCodeInputType[] {
+  if (hostInput && hostInput.length > 0) {
+    return hostInput.filter(
+      (input): input is CommandCodeInputType => input === "text" || input === "image",
+    )
+  }
   return MODEL_INPUT_MODALITIES[modelId] ?? TEXT_INPUT_ONLY
 }
 
-export function modelSupportsImageInput(modelId: string): boolean {
-  return inputModalitiesForModel(modelId).includes("image")
+export function modelSupportsImageInput(modelId: string, hostInput?: readonly string[]): boolean {
+  return inputModalitiesForModel(modelId, hostInput).includes("image")
 }
 
 export type PiThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
-
-type CommandCodeReasoningEffort = Exclude<PiThinkingLevel, "off">
-
-/**
- * Per-model reasoning efforts supported by Command Code's generate endpoint.
- *
- * The Provider API does not expose reasoning metadata. This is an exact
- * snapshot of `reasoningEfforts` from the command-code@1.15.1 model catalog
- * (`packages/shared/src/model-catalog.ts`, also published in the generated
- * `dist/bundled/command-code-knowledge/reference/models.md`). Models omitted
- * here let Command Code choose their reasoning depth, matching the CLI.
- */
-export const MODEL_EFFORTS: Readonly<Record<string, readonly CommandCodeReasoningEffort[]>> = {
-  "Qwen/Qwen3.8-Max": ["low", "medium", "xhigh"],
-  "claude-fable-5": ["low", "medium", "high", "xhigh", "max"],
-  "claude-opus-4-7": ["low", "medium", "high", "xhigh", "max"],
-  "claude-opus-4-8": ["low", "medium", "high", "xhigh", "max"],
-  "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],
-  "claude-sonnet-4-6": ["low", "medium", "high", "xhigh", "max"],
-  "claude-sonnet-5": ["low", "medium", "high", "xhigh", "max"],
-  "deepseek/deepseek-v4-flash": ["high", "max"],
-  "deepseek/deepseek-v4-pro": ["high", "max"],
-  "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
-  "gpt-5.4": ["low", "medium", "high", "xhigh"],
-  "gpt-5.4-mini": ["low", "medium", "high"],
-  "gpt-5.5": ["low", "medium", "high", "xhigh"],
-  "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
-  "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max"],
-  "gpt-5.6-terra": ["low", "medium", "high", "xhigh", "max"],
-  "google/gemini-3.1-flash-lite": ["low", "medium", "high"],
-  "google/gemini-3.5-flash": ["low", "medium", "high"],
-  "google/gemini-3.5-flash-lite": ["low", "medium", "high"],
-  "google/gemini-3.6-flash": ["low", "medium", "high"],
-  "sakana/fugu-ultra": ["high", "xhigh"],
-  "xai/grok-4.5": ["low", "medium", "high"],
-  "zai-org/GLM-5.2": ["high", "max"],
-}
 
 const PI_THINKING_LEVELS: readonly PiThinkingLevel[] = [
   "off",
@@ -128,7 +97,7 @@ export function thinkingLevelMapForEfforts(
 
 export interface ThinkingMetadata {
   thinkingLevelMap: Partial<Record<PiThinkingLevel, string | null>>
-  thinking: {
+  thinking?: {
     mode: "effort"
     effortMap: Partial<Record<CommandCodeReasoningEffort, string>>
     efforts: readonly CommandCodeReasoningEffort[]
@@ -137,25 +106,33 @@ export interface ThinkingMetadata {
 
 export function thinkingMetadataForModel(modelId: string): ThinkingMetadata | undefined {
   const efforts = MODEL_EFFORTS[modelId]
-  if (!efforts) return undefined
-  return {
-    thinkingLevelMap: thinkingLevelMapForEfforts(efforts),
-    thinking: {
-      mode: "effort",
-      effortMap: Object.fromEntries(efforts.map((effort) => [effort, effort])),
-      efforts,
-    },
+  if (efforts) {
+    return {
+      thinkingLevelMap: thinkingLevelMapForEfforts(efforts),
+      thinking: {
+        mode: "effort",
+        effortMap: Object.fromEntries(efforts.map((effort) => [effort, effort])),
+        efforts,
+      },
+    }
   }
+  if (!isReasoningModel(modelId)) return undefined
+  return { thinkingLevelMap: thinkingLevelMapForEfforts([]) }
 }
 
 function isReasoningModel(modelId: string): boolean {
-  return MODEL_EFFORTS[modelId] !== undefined
+  return MODEL_REASONING[modelId] === true
+}
+
+function maxOutputTokensForModel(modelId: string, contextLength: number): number {
+  return Math.min(contextLength, MODEL_MAX_OUTPUT_TOKENS[modelId] ?? DEFAULT_MAX_OUTPUT_TOKENS)
 }
 
 interface ApiModel {
   id: string
   name: string
   contextLength: number
+  supportedEndpoints?: readonly string[]
 }
 
 export interface CommandCodeModel {
@@ -167,8 +144,20 @@ export interface CommandCodeModel {
   maxTokens: number
 }
 
-export function apiForModelId(id: string): CommandCodeApi {
-  return id.startsWith("claude-") ? "anthropic-messages" : "openai-completions"
+/**
+ * Resolves a model to the Provider API wire that serves it.
+ *
+ * Claude models answer on `/v1/messages` only. Every other model answers on
+ * `/v1/chat/completions`, and `/provider/v1/models` advertises which of them
+ * also serve `/v1/responses`; those use the OpenAI Responses wire. Without
+ * endpoint metadata the model keeps Chat Completions, which every non-Claude
+ * model serves, so a catalog that omits the field never breaks.
+ */
+export function apiForModelId(id: string, supportedEndpoints?: readonly string[]): CommandCodeApi {
+  if (id.startsWith("claude-")) return "anthropic-messages"
+  return supportedEndpoints?.includes(RESPONSES_ENDPOINT)
+    ? "openai-responses"
+    : "openai-completions"
 }
 
 export function baseUrlForModel(apiBase: string, api: CommandCodeApi): string {
@@ -206,6 +195,17 @@ function stringField(record: Record<string, unknown>, key: string): string {
   return value
 }
 
+/** Optional string-array field. Unknown shapes are ignored so discovery keeps working. */
+function optionalStringArrayField(
+  record: Record<string, unknown>,
+  key: string,
+): readonly string[] | undefined {
+  const value = record[key]
+  if (!Array.isArray(value)) return undefined
+  const strings = value.filter((entry): entry is string => typeof entry === "string")
+  return strings.length > 0 ? strings : undefined
+}
+
 function booleanField(record: Record<string, unknown>, key: string): boolean {
   const value = record[key]
   if (typeof value !== "boolean") throw new Error(`Expected ${key} to be a boolean`)
@@ -223,10 +223,12 @@ function positiveNumberField(record: Record<string, unknown>, key: string): numb
 function parseApiModel(value: unknown): ApiModel {
   if (!isRecord(value)) throw new Error("Expected model entry to be an object")
 
+  const supportedEndpoints = optionalStringArrayField(value, "supported_endpoints")
   return {
     id: stringField(value, "id"),
     name: stringField(value, "name"),
     contextLength: positiveNumberField(value, "context_length"),
+    ...(supportedEndpoints ? { supportedEndpoints } : {}),
   }
 }
 
@@ -235,13 +237,16 @@ function parseCachedModel(value: unknown): CommandCodeModel {
 
   const id = stringField(value, "id")
   booleanField(value, "reasoning")
+  positiveNumberField(value, "maxTokens")
+  const contextWindow = positiveNumberField(value, "contextWindow")
+  const api = value.api
   return {
     id,
     name: stringField(value, "name"),
-    api: apiForModelId(id),
+    api: isCommandCodeApi(api) ? api : apiForModelId(id),
     reasoning: isReasoningModel(id),
-    contextWindow: positiveNumberField(value, "contextWindow"),
-    maxTokens: positiveNumberField(value, "maxTokens"),
+    contextWindow,
+    maxTokens: maxOutputTokensForModel(id, contextWindow),
   }
 }
 
@@ -343,10 +348,10 @@ export function commandCodeModelsFromApiResponse(value: unknown): readonly Comma
   return data.map(parseApiModel).map((model) => ({
     id: model.id,
     name: `${model.name} (CC)`,
-    api: apiForModelId(model.id),
+    api: apiForModelId(model.id, model.supportedEndpoints),
     reasoning: isReasoningModel(model.id),
     contextWindow: model.contextLength,
-    maxTokens: Math.min(model.contextLength, DEFAULT_MAX_OUTPUT_TOKENS),
+    maxTokens: maxOutputTokensForModel(model.id, model.contextLength),
   }))
 }
 
@@ -394,14 +399,68 @@ async function readCommandCodeModelsCache(cachePath: string): Promise<readonly C
   return commandCodeModelsFromCache(parsed)
 }
 
+/** Reads the cached catalog without touching the network; empty when missing or invalid. */
+export async function loadCachedCommandCodeModels(
+  cachePath: string,
+): Promise<readonly CommandCodeModel[]> {
+  try {
+    return await readCommandCodeModelsCache(cachePath)
+  } catch {
+    return []
+  }
+}
+
+/** Temporary cache files older than this are treated as orphaned and swept. */
+const STALE_TEMPORARY_CACHE_MS = 60 * 60 * 1000
+
+async function removeStaleTemporaryCaches(
+  cachePath: string,
+  currentTemporaryEntry: string,
+): Promise<void> {
+  // A host killed between the temp write and the rename below leaves an
+  // orphaned `<cache>.<pid>.tmp` behind (see #130): the background refresh
+  // is fire-and-forget, so exiting pi mid-write never reaches cleanup.
+  // Sweep those orphans on the next successful refresh. Files written
+  // recently are kept so concurrent hosts never delete each other's
+  // in-progress temp file.
+  const directory = dirname(cachePath)
+  const prefix = `${basename(cachePath)}.`
+  let entries: string[]
+  try {
+    entries = await readdir(directory)
+  } catch {
+    return
+  }
+  const now = Date.now()
+  await Promise.all(
+    entries
+      .filter(
+        (entry) =>
+          entry !== currentTemporaryEntry && entry.startsWith(prefix) && entry.endsWith(".tmp"),
+      )
+      .map(async (entry) => {
+        try {
+          const mtime = (await stat(join(directory, entry))).mtimeMs
+          if (now - mtime < STALE_TEMPORARY_CACHE_MS) return
+          await rm(join(directory, entry), { force: true })
+        } catch {
+          // Best-effort: a concurrent host may already have removed it.
+        }
+      }),
+  )
+}
+
 async function writeCommandCodeModelsCache(
   cachePath: string,
   models: readonly CommandCodeModel[],
 ): Promise<void> {
   await mkdir(dirname(cachePath), { recursive: true })
-  const temporaryPath = `${cachePath}.${process.pid}.tmp`
+  // Unique per attempt so two concurrent hosts never share a temp file.
+  const temporaryEntry = `${basename(cachePath)}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`
+  const temporaryPath = join(dirname(cachePath), temporaryEntry)
 
   try {
+    await removeStaleTemporaryCaches(cachePath, temporaryEntry)
     await writeFile(
       temporaryPath,
       `${JSON.stringify({ version: MODEL_CACHE_VERSION, models }, null, 2)}\n`,

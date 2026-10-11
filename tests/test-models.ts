@@ -1,9 +1,14 @@
 import assert from "node:assert/strict"
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, readFile, readdir, rm, utimes, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { describe, it } from "node:test"
 
+import { MODEL_EFFORT_OVERRIDES } from "../src/commandcode-catalog-overrides.ts"
+import {
+  COMMAND_CODE_CLI_VERSION,
+  MODEL_EFFORTS as CATALOG_MODEL_EFFORTS,
+} from "../src/commandcode-catalog.ts"
 import {
   apiForModelId,
   baseUrlForModel,
@@ -15,6 +20,8 @@ import {
   loadCommandCodeModels,
   MODEL_EFFORTS,
   MODEL_INPUT_MODALITIES,
+  MODEL_MAX_OUTPUT_TOKENS,
+  MODEL_REASONING,
   modelSupportsImageInput,
   thinkingLevelMapForEfforts,
   thinkingMetadataForModel,
@@ -40,7 +47,7 @@ const EXPECTED_MODELS: readonly CommandCodeModel[] = [
     id: "Qwen/Qwen3.7-Max",
     name: "Qwen 3.7 Max (CC)",
     api: "openai-completions",
-    reasoning: false,
+    reasoning: true,
     contextWindow: 1_000_000,
     maxTokens: 65_536,
   },
@@ -87,11 +94,28 @@ describe("commandCodeModelsFromApiResponse()", () => {
     assert.deepEqual(commandCodeModelsFromApiResponse(API_RESPONSE), EXPECTED_MODELS)
   })
 
-  it("routes Claude models to Anthropic Messages and all others to Chat Completions", () => {
+  it("routes each model to the wire its endpoints advertise", () => {
     assert.equal(apiForModelId("claude-sonnet-4-6"), "anthropic-messages")
+    assert.equal(apiForModelId("claude-sonnet-4-6", ["/messages"]), "anthropic-messages")
+    // Claude never moves off Messages, even if a catalog lists Responses by mistake.
+    assert.equal(
+      apiForModelId("claude-sonnet-4-6", ["/messages", "/responses"]),
+      "anthropic-messages",
+    )
+    // Without endpoint metadata, non-Claude models keep the always-available wire.
     assert.equal(apiForModelId("gpt-5.6-sol"), "openai-completions")
+    assert.equal(apiForModelId("gpt-5.6-sol", []), "openai-completions")
+    assert.equal(apiForModelId("gpt-5.6-sol", ["/chat/completions"]), "openai-completions")
+    assert.equal(
+      apiForModelId("gpt-5.6-sol", ["/chat/completions", "/responses"]),
+      "openai-responses",
+    )
     assert.equal(
       baseUrlForModel("https://api.commandcode.ai/provider/v1/", "openai-completions"),
+      "https://api.commandcode.ai/provider/v1",
+    )
+    assert.equal(
+      baseUrlForModel("https://api.commandcode.ai/provider/v1/", "openai-responses"),
       "https://api.commandcode.ai/provider/v1",
     )
     assert.equal(
@@ -100,61 +124,182 @@ describe("commandCodeModelsFromApiResponse()", () => {
     )
   })
 
-  it("matches command-code@1.15.1 image input capabilities", () => {
-    assert.deepEqual(inputModalitiesForModel("gpt-5.6-luna"), ["text", "image"])
-    assert.deepEqual(inputModalitiesForModel("meta/muse-spark-1.2"), ["text", "image"])
-    assert.deepEqual(inputModalitiesForModel("deepseek/deepseek-v4-pro"), ["text"])
-    assert.deepEqual(inputModalitiesForModel("unknown-new-model"), ["text"])
-    assert.equal(modelSupportsImageInput("gpt-5.6-luna"), true)
-    assert.equal(modelSupportsImageInput("deepseek/deepseek-v4-pro"), false)
-    assert.equal(Object.keys(MODEL_INPUT_MODALITIES).length, 37)
-  })
-
-  it("marks only known reasoning models as reasoning-capable", () => {
+  it("uses supported_endpoints to pick the Responses wire", () => {
     const models = commandCodeModelsFromApiResponse({
       object: "list",
       data: [
-        { ...API_RESPONSE.data[0], id: "deepseek/deepseek-v4-flash" },
+        {
+          ...API_RESPONSE.data[0],
+          id: "gpt-5.6-sol",
+          supported_endpoints: ["/chat/completions", "/responses"],
+        },
+        {
+          ...API_RESPONSE.data[0],
+          id: "deepseek/deepseek-v4-flash-fast",
+          supported_endpoints: ["/chat/completions"],
+        },
+        {
+          ...API_RESPONSE.data[0],
+          id: "claude-sonnet-4-6",
+          supported_endpoints: ["/messages"],
+        },
+      ],
+    })
+    assert.deepEqual(
+      models.map(({ api }) => api),
+      ["openai-responses", "openai-completions", "anthropic-messages"],
+    )
+  })
+
+  it(`uses the command-code@${COMMAND_CODE_CLI_VERSION} image capability catalog`, () => {
+    const imageModels = Object.keys(MODEL_INPUT_MODALITIES)
+    assert.ok(imageModels.length > 0)
+    for (const modelId of imageModels) {
+      assert.deepEqual(MODEL_INPUT_MODALITIES[modelId], ["text", "image"], modelId)
+      assert.deepEqual(inputModalitiesForModel(modelId), ["text", "image"], modelId)
+      assert.equal(modelSupportsImageInput(modelId), true, modelId)
+    }
+
+    const textOnlyModel = Object.keys(MODEL_REASONING).find(
+      (modelId) => !(modelId in MODEL_INPUT_MODALITIES),
+    )
+    assert.ok(textOnlyModel, "catalog should contain at least one text-only model")
+    assert.deepEqual(inputModalitiesForModel(textOnlyModel), ["text"])
+    assert.equal(modelSupportsImageInput(textOnlyModel), false)
+    assert.deepEqual(inputModalitiesForModel("unknown-new-model"), ["text"])
+    assert.equal(modelSupportsImageInput("unknown-new-model"), false)
+  })
+
+  it("advertises Qwen 3.8 Omni Flash capabilities from the CLI catalog", () => {
+    const id = "Qwen/Qwen3.8-Omni-Flash"
+    assert.deepEqual(inputModalitiesForModel(id), ["text", "image"])
+    assert.equal(MODEL_REASONING[id], true)
+    assert.deepEqual(thinkingMetadataForModel(id)?.thinking?.efforts, ["low", "medium", "xhigh"])
+    const models = commandCodeModelsFromApiResponse({
+      object: "list",
+      data: [{ ...API_RESPONSE.data[0], id }],
+    })
+    assert.equal(models[0]?.reasoning, true)
+    assert.equal(models[0]?.maxTokens, 131_072)
+  })
+
+  it("prefers host-resolved input modalities over the catalog snapshot", () => {
+    // A model published upstream after the pinned CLI release is absent from the
+    // generated catalog, so the host's resolved modalities must win.
+    assert.deepEqual(inputModalitiesForModel("unknown-new-model"), ["text"])
+    assert.deepEqual(inputModalitiesForModel("unknown-new-model", ["text", "image"]), [
+      "text",
+      "image",
+    ])
+    assert.equal(modelSupportsImageInput("unknown-new-model", ["text", "image"]), true)
+
+    const catalogVision = Object.keys(MODEL_INPUT_MODALITIES)[0]
+    // A host that narrows a catalogued vision model back to text stays authoritative.
+    assert.deepEqual(inputModalitiesForModel(catalogVision, ["text"]), ["text"])
+    assert.equal(modelSupportsImageInput(catalogVision, ["text"]), false)
+    assert.deepEqual(inputModalitiesForModel(catalogVision, ["text", "audio"]), ["text"])
+    assert.deepEqual(inputModalitiesForModel(catalogVision, ["audio"]), [])
+    assert.equal(modelSupportsImageInput(catalogVision, ["audio"]), false)
+    // An absent host list falls back to the catalog.
+    assert.deepEqual(inputModalitiesForModel(catalogVision, []), ["text", "image"])
+  })
+
+  it("tracks reasoning independently from selectable effort levels", () => {
+    const reasoningModels = Object.keys(MODEL_REASONING)
+    const effortModels = Object.keys(MODEL_EFFORTS)
+    assert.ok(reasoningModels.length > 0)
+    assert.ok(effortModels.length > 0)
+    for (const modelId of effortModels) {
+      assert.equal(MODEL_REASONING[modelId], true, `${modelId} has efforts but no reasoning flag`)
+    }
+
+    const reasoningWithoutEfforts = reasoningModels.find((modelId) => !(modelId in MODEL_EFFORTS))
+    assert.ok(reasoningWithoutEfforts, "catalog should contain a reasoning model without efforts")
+
+    const models = commandCodeModelsFromApiResponse({
+      object: "list",
+      data: [
+        { ...API_RESPONSE.data[0], id: effortModels[0] },
+        { ...API_RESPONSE.data[0], id: reasoningWithoutEfforts },
         { ...API_RESPONSE.data[0], id: "new-model-without-metadata" },
       ],
     })
 
     assert.equal(models[0]?.reasoning, true)
-    assert.equal(models[1]?.reasoning, false)
+    assert.equal(models[1]?.reasoning, true)
+    assert.deepEqual(thinkingMetadataForModel(reasoningWithoutEfforts), {
+      thinkingLevelMap: {
+        minimal: null,
+        low: null,
+        medium: null,
+        high: null,
+        xhigh: null,
+        max: null,
+      },
+    })
+    assert.equal(models[2]?.reasoning, false)
   })
 
-  it("matches the exact command-code@1.15.1 reasoning effort catalog", () => {
-    assert.deepEqual(MODEL_EFFORTS, {
-      "Qwen/Qwen3.8-Max": ["low", "medium", "xhigh"],
-      "claude-fable-5": ["low", "medium", "high", "xhigh", "max"],
-      "claude-opus-4-7": ["low", "medium", "high", "xhigh", "max"],
-      "claude-opus-4-8": ["low", "medium", "high", "xhigh", "max"],
-      "claude-opus-5": ["low", "medium", "high", "xhigh", "max"],
-      "claude-sonnet-4-6": ["low", "medium", "high", "xhigh", "max"],
-      "claude-sonnet-5": ["low", "medium", "high", "xhigh", "max"],
-      "deepseek/deepseek-v4-flash": ["high", "max"],
-      "deepseek/deepseek-v4-pro": ["high", "max"],
-      "gpt-5.3-codex": ["low", "medium", "high", "xhigh"],
-      "gpt-5.4": ["low", "medium", "high", "xhigh"],
-      "gpt-5.4-mini": ["low", "medium", "high"],
-      "gpt-5.5": ["low", "medium", "high", "xhigh"],
-      "gpt-5.6-luna": ["low", "medium", "high", "xhigh", "max"],
-      "gpt-5.6-sol": ["low", "medium", "high", "xhigh", "max"],
-      "gpt-5.6-terra": ["low", "medium", "high", "xhigh", "max"],
-      "google/gemini-3.1-flash-lite": ["low", "medium", "high"],
-      "google/gemini-3.5-flash": ["low", "medium", "high"],
-      "google/gemini-3.5-flash-lite": ["low", "medium", "high"],
-      "google/gemini-3.6-flash": ["low", "medium", "high"],
-      "sakana/fugu-ultra": ["high", "xhigh"],
-      "xai/grok-4.5": ["low", "medium", "high"],
-      "zai-org/GLM-5.2": ["high", "max"],
+  it("uses model-specific output limits from the CLI catalog", () => {
+    const limitedModels = Object.entries(MODEL_MAX_OUTPUT_TOKENS)
+    assert.ok(limitedModels.length > 0)
+    for (const [modelId, limit] of limitedModels) {
+      assert.ok(Number.isInteger(limit) && limit > 0, `${modelId} has an invalid output limit`)
+    }
+
+    const [limitedId, limit] = limitedModels[0]!
+    const models = commandCodeModelsFromApiResponse({
+      object: "list",
+      data: [
+        { ...API_RESPONSE.data[0], id: limitedId, context_length: limit * 4 },
+        { ...API_RESPONSE.data[0], id: limitedId, context_length: Math.floor(limit / 2) },
+        { ...API_RESPONSE.data[0], id: "unknown-new-model", context_length: 256_000 },
+        { ...API_RESPONSE.data[0], id: "unknown-new-model", context_length: 8_192 },
+      ],
     })
+
+    assert.deepEqual(
+      models.map(({ maxTokens }) => maxTokens),
+      [limit, Math.floor(limit / 2), 65_536, 8_192],
+    )
+  })
+
+  it(`uses the command-code@${COMMAND_CODE_CLI_VERSION} reasoning effort catalog`, () => {
+    const validEfforts = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+    assert.ok(Object.keys(MODEL_EFFORTS).length > 0)
+    for (const efforts of Object.values(MODEL_EFFORTS)) {
+      assert.ok(efforts.length > 0)
+      assert.equal(new Set(efforts).size, efforts.length)
+      assert.ok(efforts.every((effort) => validEfforts.has(effort)))
+    }
+  })
+
+  it("merges manual effort overrides over the generated catalog", () => {
+    const validEfforts = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"])
+    // An empty override map is the healthy end state once upstream publishes every
+    // level, so asserting it is non-empty made that state unreachable.
+    for (const [modelId, efforts] of Object.entries(MODEL_EFFORT_OVERRIDES)) {
+      assert.equal(MODEL_REASONING[modelId], true, `${modelId} override needs a reasoning flag`)
+      assert.equal(
+        CATALOG_MODEL_EFFORTS[modelId],
+        undefined,
+        `${modelId} now has upstream efforts; run npm run sync:commandcode-catalog to drop it`,
+      )
+      assert.ok(efforts.length > 0)
+      assert.ok(efforts.every((effort) => validEfforts.has(effort)))
+      assert.deepEqual(MODEL_EFFORTS[modelId], efforts)
+      assert.deepEqual(thinkingMetadataForModel(modelId)?.thinking?.efforts, efforts)
+    }
+    for (const [modelId, efforts] of Object.entries(CATALOG_MODEL_EFFORTS)) {
+      assert.deepEqual(MODEL_EFFORTS[modelId], efforts, `${modelId} upstream efforts changed`)
+    }
   })
 
   it("builds separate canonical pi and OMP metadata", () => {
     for (const [modelId, efforts] of Object.entries(MODEL_EFFORTS)) {
       const metadata = thinkingMetadataForModel(modelId)
       assert.ok(metadata, `${modelId} should have reasoning metadata`)
+      assert.ok(metadata.thinking)
       assert.equal(metadata.thinking.mode, "effort")
       assert.deepEqual(metadata.thinking.efforts, efforts)
       assert.deepEqual(
@@ -191,14 +336,36 @@ describe("commandCodeModelsFromApiResponse()", () => {
 describe("commandCodeModelsFromCache()", () => {
   it("accepts the current cache format", () => {
     assert.deepEqual(
-      commandCodeModelsFromCache({ version: 1, models: EXPECTED_MODELS }),
+      commandCodeModelsFromCache({ version: 2, models: EXPECTED_MODELS }),
       EXPECTED_MODELS,
     )
   })
 
+  it("keeps the wire stored in the cache", () => {
+    const cached = commandCodeModelsFromCache({
+      version: 2,
+      models: [{ ...EXPECTED_MODELS[0], id: "gpt-5.6-sol", api: "openai-responses" }],
+    })
+    assert.equal(cached[0]?.api, "openai-responses")
+  })
+
+  it("falls back to the id rule when the cached wire is missing or invalid", () => {
+    const missing = commandCodeModelsFromCache({
+      version: 2,
+      models: [{ ...EXPECTED_MODELS[0], id: "gpt-5.6-sol", api: undefined }],
+    })
+    assert.equal(missing[0]?.api, "openai-completions")
+
+    const invalid = commandCodeModelsFromCache({
+      version: 2,
+      models: [{ ...EXPECTED_MODELS[0], id: "claude-sonnet-4-6", api: "not-a-wire" }],
+    })
+    assert.equal(invalid[0]?.api, "anthropic-messages")
+  })
+
   it("normalizes cached reasoning metadata from the model id", () => {
     const cached = commandCodeModelsFromCache({
-      version: 1,
+      version: 2,
       models: [
         {
           ...EXPECTED_MODELS[0],
@@ -211,11 +378,11 @@ describe("commandCodeModelsFromCache()", () => {
   })
 
   it("rejects empty, invalid, and unsupported caches", () => {
-    assert.throws(() => commandCodeModelsFromCache({ version: 1, models: [] }))
-    assert.throws(() => commandCodeModelsFromCache({ version: 2, models: EXPECTED_MODELS }))
+    assert.throws(() => commandCodeModelsFromCache({ version: 2, models: [] }))
+    assert.throws(() => commandCodeModelsFromCache({ version: 1, models: EXPECTED_MODELS }))
     assert.throws(() =>
       commandCodeModelsFromCache({
-        version: 1,
+        version: 2,
         models: [{ ...EXPECTED_MODELS[0], contextWindow: -1 }],
       }),
     )
@@ -354,6 +521,29 @@ describe("loadCommandCodeModels()", () => {
       assert.deepEqual(result.models, [])
       assert.equal(result.source, "empty")
       assert.match(result.warning ?? "", /Unexpected token|JSON/)
+    })
+  })
+
+  it("sweeps orphaned temporary cache files when refreshing", async () => {
+    await withTemporaryCache(async ({ directory, cachePath }) => {
+      // Orphan left by a host killed mid-write (see #130): old pid-only name.
+      const orphan = `${cachePath}.123456.tmp`
+      await writeFile(orphan, "stale", "utf-8")
+      const old = new Date(Date.now() - 2 * 60 * 60 * 1000)
+      await utimes(orphan, old, old)
+      // A concurrent host's in-progress temp file must survive the sweep.
+      const concurrent = `${cachePath}.999999.tmp`
+      await writeFile(concurrent, "in progress", "utf-8")
+
+      const result = await loadCommandCodeModels({ cachePath, fetchImpl: successfulFetch() })
+
+      assert.equal(result.source, "live")
+      const entries = await readdir(directory)
+      assert.ok(!entries.includes("models.json.123456.tmp"))
+      assert.ok(entries.includes("models.json.999999.tmp"))
+      assert.ok(
+        !entries.some((entry) => entry.endsWith(".tmp") && entry !== "models.json.999999.tmp"),
+      )
     })
   })
 

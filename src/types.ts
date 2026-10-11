@@ -72,6 +72,8 @@ export interface ModelLike {
   provider: string
   maxTokens: number
   cost: ModelCost
+  /** Input modalities the host advertises, including `models.yml`/`models.json` overrides. */
+  input?: readonly string[]
   reasoning?: boolean
   thinkingLevelMap?: Partial<Record<string, string | null>>
   thinking?: {
@@ -112,6 +114,8 @@ export interface StreamOptions {
   headers?: Record<string, string>
   fetch?: typeof fetch
   maxTokens?: number
+  temperature?: number
+  sessionId?: string
   /** Resolved pi thinking level; forwarded only through the model's map. */
   reasoning?: string
   onPayload?: (payload: unknown, model: ModelLike) => unknown | Promise<unknown>
@@ -173,6 +177,12 @@ export type AssistantMessageEvent =
       partial: AssistantMessageLike
     }
   | {
+      type: "toolcall_delta"
+      contentIndex: number
+      delta: string
+      partial: AssistantMessageLike
+    }
+  | {
       type: "toolcall_end"
       contentIndex: number
       toolCall: ToolCallContent
@@ -188,7 +198,7 @@ export interface AssistantMessageEventStreamLike extends AsyncIterable<Assistant
 
 export interface CoreDependencies {
   createStream: () => AssistantMessageEventStreamLike
-  calculateCost: (model: ModelLike, usage: Usage) => void
+  calculateCost: (model: ModelLike, usage: Usage, atMs?: number) => void
   apiBase?: string
   fetchImpl?: typeof fetch
   authPaths?: readonly string[]

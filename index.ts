@@ -6,6 +6,7 @@
  */
 
 import { AssistantMessageEventStream } from "@earendil-works/pi-ai"
+import * as piAiCompat from "@earendil-works/pi-ai/compat"
 import { streamSimple as streamNativeProvider } from "@earendil-works/pi-ai/compat"
 import {
   getAgentDir,
@@ -16,44 +17,151 @@ import {
 import { join } from "node:path"
 
 import { getConfiguredApiKey } from "./src/api-key.ts"
+import { pickCommandCodeApiKey, withResolvedCommandCodeApiKey } from "./src/converters.ts"
 import { createStreamCommandCode } from "./src/core.ts"
-import { calculateCommandCodeCost } from "./src/cost.ts"
+import { calculateCommandCodeCost, commandCodeCostRatesAt } from "./src/cost.ts"
 import {
+  apiForModelId,
   baseUrlForModel,
   DEFAULT_MODELS_URL,
   DEFAULT_PROVIDER_API_BASE,
   getModelsTimeoutMs,
   inputModalitiesForModel,
+  loadCachedCommandCodeModels,
   loadCommandCodeModels,
+  MODEL_EFFORTS,
   thinkingMetadataForModel,
+  type CommandCodeApi,
   type CommandCodeModel,
 } from "./src/models.ts"
 import { getApiKey as getOAuthApiKey, login, refreshToken } from "./src/oauth.ts"
 import { normalizeCommandCodeMessage } from "./src/overflow.ts"
 import { MODEL_COSTS, ZERO_MODEL_COST } from "./src/pricing.ts"
+import { registerCommandCodeQuota } from "./src/quota-command.ts"
+import { normalizeCommandCodeResponsesResponse } from "./src/responses-stream.ts"
 import { createCommandCodeRuntime } from "./src/runtime.ts"
+import { createCommandCodeUsageProvider, type UsageProvider } from "./src/usage.ts"
+import { transcriptReadersFrom, withTranscriptPromptAndTools } from "./src/transcript.ts"
 import { createCommandCodeTransportRouter } from "./src/transport.ts"
 
+const COMMAND_CODE_API = "commandcode-custom"
+const COMPAT_SOURCE_ID = "pi-commandcode-provider"
+
+type CompatStreamFunction = (
+  model: Parameters<typeof streamNativeProvider>[0],
+  context: Parameters<typeof streamNativeProvider>[1],
+  options?: Parameters<typeof streamNativeProvider>[2],
+) => AssistantMessageEventStream
+
+/**
+ * pi's compat entrypoint exposes `registerApiProvider`; Oh My Pi maps
+ * `@earendil-works/pi-ai/compat` onto its own pi-ai, which lacks that export
+ * and registers custom APIs itself inside `registerProvider`. Resolve the
+ * function at runtime so the extension loads on both hosts.
+ */
+function compatApiProviderRegistrar(): ((...args: unknown[]) => unknown) | undefined {
+  const register = (piAiCompat as { registerApiProvider?: unknown }).registerApiProvider
+  return typeof register === "function" ? (register as (...args: unknown[]) => unknown) : undefined
+}
+
+function registerCompatApiProvider(stream: CompatStreamFunction): void {
+  compatApiProviderRegistrar()?.(
+    { api: COMMAND_CODE_API, stream, streamSimple: stream },
+    COMPAT_SOURCE_ID,
+  )
+}
+
+/**
+ * The `apiKey` handed to `registerProvider` means different things per host.
+ *
+ * pi parses `$COMMAND_CODE_API_KEY` as an env template: unresolved means
+ * "not configured", so `/login` credentials and `--api-key` take over, and
+ * the entry keeps the API-key auth method registered next to OAuth. Without
+ * it pi composes an OAuth-only provider and drops stored `api_key`
+ * credentials and `--api-key`.
+ *
+ * Oh My Pi has no template notion: an unresolved value stays a literal config
+ * override that shadows its `/login` credential store and is sent verbatim as
+ * `Authorization: Bearer $COMMAND_CODE_API_KEY`. There, omit `apiKey` unless
+ * a real key is configured; OMP then reads env keys and stored credentials
+ * itself.
+ *
+ * Hosts are told apart by the same `registerApiProvider` probe used for the
+ * compat registry: pi exports it, OMP does not.
+ */
+function providerApiKey(): string | undefined {
+  const configured = pickCommandCodeApiKey(getConfiguredApiKey(), undefined)
+  if (configured) return configured
+  return compatApiProviderRegistrar() ? "$COMMAND_CODE_API_KEY" : undefined
+}
+
 function commandCodeHeaders(): Record<string, string> | undefined {
-  if (process.env.COMMANDCODE_ZDR === "1") {
+  if (process.env.CMD_ZDR === "1" || process.env.COMMANDCODE_ZDR === "1") {
     return { "x-cmd-zdr": "1" }
   }
   return undefined
+}
+
+/**
+ * The registered config, plus Oh My Pi's extension-only usage hook.
+ *
+ * `usage` is not part of pi's `ProviderConfig`; pi ignores the extra field,
+ * while OMP turns it into the account's usage report. Both use the same
+ * registration call, so the field is attached unconditionally.
+ */
+type CommandCodeProviderConfig = ProviderConfig & { usage?: UsageProvider }
+
+type CommandCodeModelCompat = NonNullable<ProviderConfig["models"]>[number]["compat"]
+
+/**
+ * Compatibility flags per wire. Chat Completions mirrors what the Provider API
+ * accepts for open models; Responses leaves pi's defaults (store off, encrypted
+ * reasoning) and only mutes the OpenAI extras Command Code does not advertise;
+ * Anthropic keeps the existing Claude tuning.
+ */
+function compatForModel(model: CommandCodeModel): CommandCodeModelCompat {
+  if (model.api === "openai-responses") {
+    return {
+      supportsDeveloperRole: false,
+      supportsLongCacheRetention: false,
+      sessionAffinityFormat: "openai-nosession",
+    }
+  }
+  if (model.api === "anthropic-messages") {
+    return {
+      supportsEagerToolInputStreaming: false,
+      supportsLongCacheRetention: false,
+      supportsCacheControlOnTools: false,
+      supportsToolReferences: false,
+      ...(model.reasoning ? { forceAdaptiveThinking: true } : {}),
+    }
+  }
+  return {
+    supportsStore: false,
+    supportsDeveloperRole: false,
+    supportsReasoningEffort: MODEL_EFFORTS[model.id] !== undefined,
+    maxTokensField: "max_tokens",
+  }
 }
 
 function createProviderConfig(
   models: readonly CommandCodeModel[],
   apiBase: string,
   streamCommandCode: ProviderConfig["streamSimple"],
-): ProviderConfig {
+): CommandCodeProviderConfig {
   const headers = commandCodeHeaders()
   return {
     name: "Command Code",
     baseUrl: apiBase,
-    apiKey: getConfiguredApiKey() ?? "$COMMANDCODE_API_KEY",
-    api: "openai-completions",
+    apiKey: providerApiKey(),
+    api: COMMAND_CODE_API,
     streamSimple: streamCommandCode,
     headers,
+    // Same alpha endpoints and credentials as the /commandcode-quota command.
+    usage: createCommandCodeUsageProvider({
+      apiBase: legacyApiBase(apiBase),
+      headers,
+    }),
     oauth: {
       name: "Command Code",
       login,
@@ -63,7 +171,7 @@ function createProviderConfig(
     models: models.map((model) => ({
       id: model.id,
       name: model.name,
-      api: model.api,
+      api: COMMAND_CODE_API,
       baseUrl: baseUrlForModel(apiBase, model.api),
       reasoning: model.reasoning,
       ...(thinkingMetadataForModel(model.id) ?? {}),
@@ -72,21 +180,7 @@ function createProviderConfig(
       contextWindow: model.contextWindow,
       maxTokens: model.maxTokens,
       headers,
-      compat:
-        model.api === "openai-completions"
-          ? {
-              supportsStore: false,
-              supportsDeveloperRole: false,
-              supportsReasoningEffort: true,
-              maxTokensField: "max_tokens",
-            }
-          : {
-              supportsEagerToolInputStreaming: false,
-              supportsLongCacheRetention: false,
-              supportsCacheControlOnTools: false,
-              supportsToolReferences: false,
-              ...(model.reasoning ? { forceAdaptiveThinking: true } : {}),
-            },
+      compat: compatForModel(model),
     })),
   }
 }
@@ -96,6 +190,15 @@ function legacyApiBase(providerApiBase: string): string {
 }
 
 export default async function (pi: ExtensionAPI) {
+  // Hosts may select their built-in Command Code model before loading extensions.
+  // Rebind that stale selection to our registered transport before the first turn.
+  pi.on("session_start", async (_event, ctx) => {
+    if (ctx.model?.provider !== "commandcode") return
+    const registered = ctx.modelRegistry.find("commandcode", ctx.model.id)
+    if (registered?.api === COMMAND_CODE_API && ctx.model.api !== COMMAND_CODE_API) {
+      await pi.setModel(registered)
+    }
+  })
   const apiBase = process.env.COMMANDCODE_API_BASE ?? DEFAULT_PROVIDER_API_BASE
   const modelsUrl = process.env.COMMANDCODE_MODELS_URL ?? DEFAULT_MODELS_URL
   const modelsTimeoutMs = getModelsTimeoutMs()
@@ -106,11 +209,67 @@ export default async function (pi: ExtensionAPI) {
     calculateCost: calculateCommandCodeCost,
     apiBase: legacyApiBase(apiBase),
   })
+  const resolveStreamOptions = (options?: Parameters<typeof streamNativeProvider>[2]) =>
+    withResolvedCommandCodeApiKey(options, getConfiguredApiKey())
+  // The provider transport delegates to pi-ai, which reads the transcript
+  // itself. The generate transport builds its own request body and needs the
+  // flat prompt and tool fields that pi 0.86+ no longer passes.
+  const transcriptReaders = transcriptReadersFrom(piAiCompat)
+  // The host dispatches every Command Code model through one custom api id, so
+  // the wire each model answers on is resolved here from the catalog that
+  // `createProviderConfig` registered. Unknown ids fall back to the id rule.
+  const modelApis = new Map<string, CommandCodeApi>()
+  const resolveModelApi = (modelId: string): CommandCodeApi =>
+    modelApis.get(modelId) ?? apiForModelId(modelId)
+  let streamWarning: string | undefined
   const transport = createCommandCodeTransportRouter({
     createStream: () => new AssistantMessageEventStream(),
-    streamProvider: streamNativeProvider,
-    streamGenerate,
+    streamProvider: (model, context, options) => {
+      const wire = resolveModelApi(model.id)
+      const resolvedOptions: Parameters<typeof streamNativeProvider>[2] =
+        resolveStreamOptions(options)
+      const nativeOptions =
+        wire === "openai-responses"
+          ? {
+              ...resolvedOptions,
+              fetch: async (...args: Parameters<typeof fetch>) =>
+                normalizeCommandCodeResponsesResponse(
+                  await (resolvedOptions?.fetch ?? fetch)(...args),
+                  (warning) => {
+                    streamWarning = warning
+                  },
+                ),
+            }
+          : resolvedOptions
+      return streamNativeProvider(
+        {
+          ...model,
+          api: wire,
+          cost: commandCodeCostRatesAt(model.id, model.cost),
+          compat: model.compatConfig ?? model.compat,
+        },
+        context,
+        nativeOptions,
+      )
+    },
+    streamGenerate: (model, context, options) =>
+      streamGenerate(
+        model,
+        withTranscriptPromptAndTools(context, transcriptReaders),
+        resolveStreamOptions(options),
+      ),
   })
+
+  // pi dispatches the main chat through the registered provider, but sibling
+  // extensions that call `streamSimple` from `@earendil-works/pi-ai/compat`
+  // with a Command Code model resolve `model.api` through the compat
+  // api-registry, which knows nothing about extension providers. Register the
+  // custom api there so those calls reach the same transport. The registry
+  // resolves no credentials for extension providers, so fall back to the
+  // configured key when the caller passes none or a placeholder.
+  const compatStream: CompatStreamFunction = (model, context, options) =>
+    transport.stream(model, context, resolveStreamOptions(options)) as AssistantMessageEventStream
+  registerCompatApiProvider(compatStream)
 
   pi.on("message_end", async (event, ctx) => {
     if (event.message.role !== "assistant") return
@@ -118,17 +277,32 @@ export default async function (pi: ExtensionAPI) {
     return normalized ? { message: normalized.message } : undefined
   })
 
+  registerCommandCodeQuota(pi, {
+    apiBase: legacyApiBase(apiBase),
+    headers: commandCodeHeaders(),
+  })
+
   const runtime = createCommandCodeRuntime<ProviderConfig, ExtensionCommandContext>(pi, {
     endpoint: modelsUrl,
     cachePath: modelsCachePath,
-    loadModels: () =>
+    loadModels: (signal) =>
       loadCommandCodeModels({
         url: modelsUrl,
         cachePath: modelsCachePath,
         timeoutMs: modelsTimeoutMs,
+        signal,
       }),
-    createProviderConfig: (models) => createProviderConfig(models, apiBase, transport.stream),
+    loadCachedModels: () => loadCachedCommandCodeModels(modelsCachePath),
+    createProviderConfig: (models) => {
+      for (const model of models) modelApis.set(model.id, model.api)
+      return createProviderConfig(models, apiBase, transport.stream)
+    },
     getTransport: transport.getTransport,
+    getStreamWarning: () => streamWarning,
+  })
+
+  pi.on("session_shutdown", () => {
+    runtime.dispose()
   })
 
   await runtime.initialize()

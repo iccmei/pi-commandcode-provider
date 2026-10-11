@@ -13,10 +13,13 @@ import { delimiter, dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
-const PROJECT_DIR = resolve(__dirname, "..")
+// Package release checks load only the installed artifact, never the checkout.
+const PROJECT_DIR = resolve(process.env.COMMANDCODE_TEST_PACKAGE_DIR ?? resolve(__dirname, ".."))
 const EXT_PATH = resolve(PROJECT_DIR, "index.ts")
+const COMPAT_CALLER_EXT_PATH = resolve(__dirname, "fixtures", "compat-caller-extension.ts")
 const TEST_MODEL = "gpt-5.4"
 const CLAUDE_TEST_MODEL = "claude-sonnet-4-6"
+const RESPONSES_TEST_MODEL = "deepseek/deepseek-v4.1-flash-fast"
 
 function findPiBinary() {
   if (process.env.PI_BIN) return process.env.PI_BIN
@@ -38,12 +41,20 @@ function findPiBinary() {
 
 const PI_BIN = findPiBinary()
 if (!PI_BIN) {
+  if (process.env.PI_LOCAL_REQUIRED === "1") {
+    console.error("[pi-local] FAIL - pi is required but not on PATH and PI_BIN is unset")
+    process.exit(1)
+  }
   console.log("[pi-local] SKIP — pi is not on PATH")
   process.exit(0)
 }
 
 const piCheck = spawnSync(PI_BIN, ["--help"], { stdio: "ignore" })
 if (piCheck.error) {
+  if (process.env.PI_LOCAL_REQUIRED === "1") {
+    console.error(`[pi-local] FAIL - pi failed to start: ${piCheck.error.message}`)
+    process.exit(1)
+  }
   console.log(`[pi-local] SKIP — pi failed to start: ${piCheck.error.message}`)
   process.exit(0)
 }
@@ -51,11 +62,19 @@ if (piCheck.error) {
 let requestCount = 0
 let modelListRequestCount = 0
 let lastRequestBody
+let lastRequestPath
 let lastRequestHeaders = {}
+// When true the Provider API answers 403 upgrade_required, as it does for
+// plans without Provider API access, so requests fall back to /alpha/generate.
+let providerUpgradeRequired = false
 let overflowMode = false
 let overflowRequestCount = 0
 let modelsDelayMs = 0
 let includeRefreshedModel = false
+let includeResponsesModel = false
+// When set, the Responses mock holds the reasoning item open until the test
+// resolves this promise, proving deltas arrive before the item completes.
+let responsesReasoningGate
 
 function modelCatalog() {
   const data = [
@@ -66,6 +85,7 @@ function modelCatalog() {
       owned_by: "command-code",
       name: "GPT 5.4",
       context_length: 1_000_000,
+      supported_endpoints: ["/chat/completions"],
     },
     {
       id: CLAUDE_TEST_MODEL,
@@ -74,6 +94,7 @@ function modelCatalog() {
       owned_by: "command-code",
       name: "Claude Sonnet 4.6",
       context_length: 200_000,
+      supported_endpoints: ["/messages"],
     },
     {
       id: "cc-second-model",
@@ -82,8 +103,22 @@ function modelCatalog() {
       owned_by: "command-code",
       name: "Qwen 3.7 Max",
       context_length: 1_000_000,
+      supported_endpoints: ["/chat/completions"],
     },
   ]
+  // The Responses mock model is only served to the Responses routing test:
+  // the RPC lifecycle test below asserts exact catalog counts (3, then 4).
+  if (includeResponsesModel) {
+    data.push({
+      id: RESPONSES_TEST_MODEL,
+      object: "model",
+      created: 1779824324,
+      owned_by: "command-code",
+      name: "DeepSeek V4.1 Flash Fast",
+      context_length: 1_000_000,
+      supported_endpoints: ["/chat/completions", "/responses"],
+    })
+  }
   if (includeRefreshedModel) {
     data.push({
       id: "cc-refreshed-model",
@@ -97,8 +132,116 @@ function modelCatalog() {
   return { object: "list", data }
 }
 
+/** Minimal OpenAI Responses stream: one assistant text message, then a terminal event. */
+async function writeResponsesStream(res, text) {
+  const item = {
+    type: "message",
+    id: "msg_mock",
+    role: "assistant",
+    status: "completed",
+    content: [{ type: "output_text", text, annotations: [] }],
+  }
+  const send = (event, name) =>
+    res.write(`${name ? `event: ${name}\n` : ""}data: ${JSON.stringify(event)}\n\n`)
+  send({
+    type: "response.created",
+    response: { id: "resp_mock", object: "response", status: "in_progress", output: [] },
+  })
+  const reasoningItem = {
+    type: "reasoning",
+    id: "rs_mock",
+    summary: [],
+    content: [{ type: "reasoning_text", text: "We think" }],
+  }
+  const textIndex = responsesReasoningGate ? 1 : 0
+  if (responsesReasoningGate) {
+    send({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "reasoning", id: "rs_mock", summary: [], content: [] },
+    })
+    send(
+      {
+        type: "response.reasoning.delta",
+        output_index: 0,
+        content_index: 0,
+        item_id: "rs_mock",
+        delta: "We",
+      },
+      "response.reasoning.delta",
+    )
+    send(
+      {
+        type: "response.reasoning.delta",
+        output_index: 0,
+        content_index: 0,
+        item_id: "rs_mock",
+        delta: " think",
+      },
+      "response.reasoning.delta",
+    )
+    await responsesReasoningGate
+    send({
+      type: "response.reasoning.done",
+      output_index: 0,
+      content_index: 0,
+      item_id: "rs_mock",
+      text: "We think",
+    })
+    send({ type: "response.output_item.done", output_index: 0, item: reasoningItem })
+  }
+  send({
+    type: "response.output_item.added",
+    output_index: textIndex,
+    item: {
+      type: "message",
+      id: "msg_mock",
+      role: "assistant",
+      status: "in_progress",
+      content: [],
+    },
+  })
+  send({
+    type: "response.output_text.delta",
+    output_index: textIndex,
+    content_index: 0,
+    item_id: "msg_mock",
+    delta: text,
+  })
+  send({
+    type: "response.output_text.done",
+    output_index: textIndex,
+    content_index: 0,
+    item_id: "msg_mock",
+    text,
+  })
+  send({ type: "response.output_item.done", output_index: textIndex, item })
+  send({
+    type: "response.completed",
+    response: {
+      id: "resp_mock",
+      object: "response",
+      status: "completed",
+      output: responsesReasoningGate ? [reasoningItem, item] : [item],
+      usage: {
+        input_tokens: 1,
+        output_tokens: 1,
+        total_tokens: 2,
+        input_tokens_details: { cached_tokens: 0 },
+        output_tokens_details: { reasoning_tokens: 0 },
+      },
+    },
+  })
+  res.end()
+}
+
 const server = createServer((req, res) => {
-  if (req.method === "GET" && req.url === "/provider/v1/models") {
+  // Match on the pathname only. Newer pi releases append a query string (for
+  // example `/provider/v1/messages?beta=true`) when the Anthropic SDK streams,
+  // and an exact URL comparison turned that into a 404 that failed every PR.
+  const pathname = new URL(req.url ?? "/", "http://localhost").pathname
+
+  if (req.method === "GET" && pathname === "/provider/v1/models") {
     modelListRequestCount += 1
     const respond = () => {
       if (res.destroyed) return
@@ -110,15 +253,18 @@ const server = createServer((req, res) => {
     return
   }
 
-  const isOpenAIRequest = req.method === "POST" && req.url === "/provider/v1/chat/completions"
-  const isAnthropicRequest = req.method === "POST" && req.url === "/provider/v1/messages"
-  if (!isOpenAIRequest && !isAnthropicRequest) {
+  const isOpenAIRequest = req.method === "POST" && pathname === "/provider/v1/chat/completions"
+  const isResponsesRequest = req.method === "POST" && pathname === "/provider/v1/responses"
+  const isAnthropicRequest = req.method === "POST" && pathname === "/provider/v1/messages"
+  const isGenerateRequest = req.method === "POST" && pathname === "/alpha/generate"
+  if (!isOpenAIRequest && !isResponsesRequest && !isAnthropicRequest && !isGenerateRequest) {
     res.writeHead(404)
     res.end("Not found")
     return
   }
 
   requestCount += 1
+  lastRequestPath = pathname
   if (overflowMode) overflowRequestCount += 1
   lastRequestHeaders = Object.fromEntries(
     Object.entries(req.headers).map(([key, value]) => [
@@ -136,6 +282,21 @@ const server = createServer((req, res) => {
       lastRequestBody = JSON.parse(body)
     } catch {
       lastRequestBody = undefined
+    }
+
+    if (providerUpgradeRequired && !isGenerateRequest) {
+      res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" })
+      res.end(JSON.stringify({ error: { code: "upgrade_required", type: "permission_error" } }))
+      return
+    }
+
+    if (isGenerateRequest) {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" })
+      res.write(`${JSON.stringify({ type: "text-delta", text: "mock-pi-ok" })}\n`)
+      res.end(
+        `${JSON.stringify({ type: "finish", finishReason: "stop", totalUsage: { inputTokens: 1, outputTokens: 1 } })}\n`,
+      )
+      return
     }
 
     if (overflowMode && overflowRequestCount === 2) {
@@ -163,6 +324,10 @@ const server = createServer((req, res) => {
           ? "compaction-summary"
           : "overflow-recovered"
       : "mock-pi-ok"
+    if (isResponsesRequest) {
+      writeResponsesStream(res, text).catch((error) => res.destroy(error))
+      return
+    }
     if (isAnthropicRequest) {
       res.write(
         `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "mock", type: "message", role: "assistant", content: [], model: CLAUDE_TEST_MODEL, stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 0 } } })}\n\n`,
@@ -196,7 +361,7 @@ const server = createServer((req, res) => {
   })
 })
 
-await new Promise((resolve) => server.listen(0, resolve))
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
 const address = server.address()
 const port = typeof address === "object" && address ? address.port : 0
 const apiBase = `http://127.0.0.1:${port}`
@@ -215,22 +380,34 @@ const env = {
   PI_CODING_AGENT_DIR: agentDir,
   PI_CODING_AGENT_SESSION_DIR: join(tempHome, "sessions"),
   COMMANDCODE_API_BASE: `${apiBase}/provider/v1`,
-  COMMANDCODE_API_KEY: "mock-key",
-  COMMANDCODE_ZDR: "1",
+  COMMAND_CODE_API_KEY: "mock-key",
+  CMD_ZDR: "1",
   COMMANDCODE_MODELS_URL: `${apiBase}/provider/v1/models`,
 }
 
-function runPi(args, timeoutMs = 30_000) {
+function runPi(args, timeoutOrOptions = 30_000) {
+  const options =
+    typeof timeoutOrOptions === "number" ? { timeoutMs: timeoutOrOptions } : timeoutOrOptions
+  const timeoutMs = options.timeoutMs ?? 30_000
+  const childEnv = { ...env }
+  for (const [key, value] of Object.entries(options.env ?? {})) {
+    if (value === undefined) delete childEnv[key]
+    else childEnv[key] = value
+  }
   return new Promise((resolve) => {
     const child = spawn(PI_BIN, args, {
       cwd: PROJECT_DIR,
-      env,
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
     })
+    const waitForClose = rpcChildCloseWaiter(child)
     let stdout = ""
     let stderr = ""
-    const timer = setTimeout(() => {
+    let timedOut = false
+    const timer = setTimeout(async () => {
+      timedOut = true
       child.kill()
+      await waitForClose()
       resolve({
         code: -1,
         stdout,
@@ -245,9 +422,22 @@ function runPi(args, timeoutMs = 30_000) {
     })
     child.on("close", (code) => {
       clearTimeout(timer)
-      resolve({ code, stdout, stderr })
+      if (!timedOut) resolve({ code, stdout, stderr })
     })
   })
+}
+
+/** Observe close before shutdown so cleanup never races session-file writes. */
+function rpcChildCloseWaiter(child) {
+  const closed = new Promise((resolve) => child.once("close", resolve))
+  return async () => {
+    const timer = setTimeout(() => child.kill("SIGKILL"), 5_000)
+    try {
+      await closed
+    } finally {
+      clearTimeout(timer)
+    }
+  }
 }
 
 async function runRpcQuery(
@@ -255,6 +445,7 @@ async function runRpcQuery(
   promptMessage = "say mock token",
   extraArgs = [],
   promptFields = {},
+  options = {},
 ) {
   const child = spawn(
     PI_BIN,
@@ -267,7 +458,7 @@ async function runRpcQuery(
       "--provider",
       "commandcode",
       "--model",
-      TEST_MODEL,
+      options.model ?? TEST_MODEL,
       ...extraArgs,
     ],
     {
@@ -277,6 +468,7 @@ async function runRpcQuery(
     },
   )
 
+  const waitForClose = rpcChildCloseWaiter(child)
   let stdout = ""
   let stderr = ""
   let buffer = ""
@@ -323,6 +515,7 @@ async function runRpcQuery(
         try {
           const event = JSON.parse(trimmed)
           events.push(event)
+          options.onEvent?.(event)
           if (event.type === "response" && event.id === "prompt-1" && event.success === true) {
             sawPromptAccepted = true
           }
@@ -350,6 +543,7 @@ async function runRpcQuery(
   })
 
   const ok = await done
+  await waitForClose()
   return {
     ok,
     stdout,
@@ -382,6 +576,7 @@ async function runRpcExtensionCommands(timeoutMs = 30_000) {
     },
   )
 
+  const waitForClose = rpcChildCloseWaiter(child)
   let buffer = ""
   let stderr = ""
   const events = []
@@ -415,9 +610,9 @@ async function runRpcExtensionCommands(timeoutMs = 30_000) {
     stderr += chunk.toString("utf-8")
   })
 
-  const waitFor = (predicate) =>
+  const waitFor = (predicate, fromIndex = 0) =>
     new Promise((resolve, reject) => {
-      const existing = events.find(predicate)
+      const existing = events.slice(fromIndex).find(predicate)
       if (existing) {
         resolve(existing)
         return
@@ -439,17 +634,27 @@ async function runRpcExtensionCommands(timeoutMs = 30_000) {
     )
     const commandNames = commandsResponse.data?.commands?.map((command) => command.name) ?? []
 
-    send({ id: "status-before", type: "prompt", message: "/commandcode-status" })
-    await waitFor(
-      (event) => event.type === "response" && event.id === "status-before" && event.success,
-    )
-    const statusBefore = await waitFor(
-      (event) =>
-        event.type === "extension_ui_request" &&
-        event.method === "notify" &&
-        typeof event.message === "string" &&
-        event.message.includes("model count: 3"),
-    )
+    // The cached catalog registers immediately and refreshes in the
+    // background. `/commandcode-refresh` coalesces with an in-flight refresh,
+    // so the status must report the startup refresh as finished before the
+    // catalog is changed; otherwise the command reports the old catalog.
+    let statusBefore
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const id = `status-before-${attempt}`
+      const fromIndex = events.length
+      send({ id, type: "prompt", message: "/commandcode-status" })
+      await waitFor((event) => event.type === "response" && event.id === id && event.success)
+      statusBefore = await waitFor(
+        (event) =>
+          event.type === "extension_ui_request" &&
+          event.method === "notify" &&
+          typeof event.message === "string" &&
+          event.message.includes("model count: 3"),
+        fromIndex,
+      )
+      if (/source: live[\s\S]*refresh: idle/.test(statusBefore.message)) break
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
 
     includeRefreshedModel = true
     send({ id: "refresh", type: "prompt", message: "/commandcode-refresh" })
@@ -483,6 +688,78 @@ async function runRpcExtensionCommands(timeoutMs = 30_000) {
     }
   } finally {
     child.kill()
+    await waitForClose()
+  }
+}
+
+async function runRpcCompatCall(timeoutMs = 30_000) {
+  const child = spawn(
+    PI_BIN,
+    [
+      "--no-extensions",
+      "--mode",
+      "rpc",
+      "-e",
+      EXT_PATH,
+      "-e",
+      COMPAT_CALLER_EXT_PATH,
+      "--provider",
+      "commandcode",
+      "--model",
+      TEST_MODEL,
+    ],
+    {
+      cwd: PROJECT_DIR,
+      env,
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  )
+
+  const waitForClose = rpcChildCloseWaiter(child)
+  let buffer = ""
+  let stderr = ""
+
+  const notification = new Promise((resolve, reject) => {
+    const timer = setTimeout(
+      () => reject(new Error(`compat-call timeout. stderr: ${stderr.slice(-500)}`)),
+      timeoutMs,
+    )
+    child.stdout.on("data", (chunk) => {
+      buffer += chunk.toString("utf-8")
+      const lines = buffer.split("\n")
+      buffer = lines.pop() ?? ""
+      for (const line of lines) {
+        if (!line.trim()) continue
+        let event
+        try {
+          event = JSON.parse(line)
+        } catch {
+          continue
+        }
+        if (
+          event.type === "extension_ui_request" &&
+          event.method === "notify" &&
+          typeof event.message === "string" &&
+          event.message.startsWith("compat-call")
+        ) {
+          clearTimeout(timer)
+          resolve(event.message)
+        }
+      }
+    })
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk.toString("utf-8")
+    })
+  })
+
+  try {
+    child.stdin.write(
+      `${JSON.stringify({ id: "compat", type: "prompt", message: "/compat-call" })}\n`,
+    )
+    return { message: await notification, stderr }
+  } finally {
+    child.kill()
+    await waitForClose()
   }
 }
 
@@ -507,6 +784,7 @@ async function runRpcOverflowRecovery(timeoutMs = 60_000) {
     },
   )
 
+  const waitForClose = rpcChildCloseWaiter(child)
   let buffer = ""
   let stderr = ""
   const events = []
@@ -563,6 +841,7 @@ async function runRpcOverflowRecovery(timeoutMs = 60_000) {
   })
 
   const outcome = await result
+  await waitForClose()
   return {
     ...outcome,
     requests: overflowRequestCount,
@@ -596,8 +875,10 @@ try {
     firstOfflineList.stdout || firstOfflineList.stderr,
     /No models matching|No models available/,
   )
-  assert.match(firstOfflineList.stderr, /no valid cached catalog/)
-  assert.match(firstOfflineList.stderr, /until \/commandcode-refresh succeeds/)
+  assert.doesNotMatch(
+    firstOfflineList.stderr,
+    /\[commandcode\]|no valid cached catalog|until \/commandcode-refresh succeeds/,
+  )
   assert.throws(() => accessSync(modelsCachePath, constants.R_OK), /ENOENT|no such file/i)
 
   // A fresh process re-runs the extension entrypoint, which is the same path /reload uses.
@@ -638,7 +919,7 @@ try {
   const offlineListOutput = offlineList.stdout || offlineList.stderr
   assert.match(offlineListOutput, /gpt-5\.4/)
   assert.match(offlineListOutput, /cc-second-model/)
-  assert.match(offlineList.stderr, /Using the cached catalog/)
+  assert.doesNotMatch(offlineList.stderr, /\[commandcode\]|Using the cached catalog/)
 
   console.log("[pi-local] use a cached model while model discovery is offline")
   requestCount = 0
@@ -658,7 +939,7 @@ try {
   )
   assert.equal(offlinePrint.code, 0, offlinePrint.stderr)
   assert.match(offlinePrint.stdout, /mock-pi-ok/)
-  assert.match(offlinePrint.stderr, /Using the cached catalog/)
+  assert.doesNotMatch(offlinePrint.stderr, /\[commandcode\]|Using the cached catalog/)
   assert.equal(requestCount, 1)
   env.COMMANDCODE_MODELS_URL = onlineModelsUrl
 
@@ -674,9 +955,40 @@ try {
   const timeoutElapsedMs = Date.now() - timeoutStartedAt
   assert.equal(timedOutList.code, 0, timedOutList.stderr)
   assert.ok(timeoutElapsedMs < 2_000, `model discovery took ${timeoutElapsedMs}ms`)
-  assert.match(timedOutList.stderr, /timed out after 50ms/i)
+  assert.doesNotMatch(timedOutList.stderr, /\[commandcode\]|timed out after 50ms/i)
   modelsDelayMs = 0
   delete env.COMMANDCODE_MODELS_TIMEOUT_MS
+
+  console.log("[pi-local] cached catalog starts without waiting for slow discovery")
+  const warmup = await runPi(
+    ["--no-extensions", "-e", EXT_PATH, "--list-models", "commandcode"],
+    20_000,
+  )
+  assert.equal(warmup.code, 0, warmup.stderr)
+  assert.doesNotThrow(() => accessSync(modelsCachePath, constants.R_OK))
+  modelsDelayMs = 5_000
+  requestCount = 0
+  const cachedStartedAt = Date.now()
+  const cachedPrint = await runPi(
+    [
+      "--no-extensions",
+      "-e",
+      EXT_PATH,
+      "-p",
+      "say mock token",
+      "--provider",
+      "commandcode",
+      "--model",
+      TEST_MODEL,
+    ],
+    30_000,
+  )
+  const cachedElapsedMs = Date.now() - cachedStartedAt
+  assert.equal(cachedPrint.code, 0, cachedPrint.stderr)
+  assert.match(cachedPrint.stdout, /mock-pi-ok/)
+  assert.equal(requestCount, 1)
+  assert.ok(cachedElapsedMs < 5_000, `cached start took ${cachedElapsedMs}ms`)
+  modelsDelayMs = 0
 
   console.log("[pi-local] print mode with reasoning and tool schemas")
   requestCount = 0
@@ -717,6 +1029,215 @@ try {
     editTool?.function?.parameters?.properties?.edits?.items?.properties?.oldText?.type,
     "string",
   )
+
+  // pi 0.86+ passes providers a TranscriptContext whose system prompt and tools
+  // live in system messages. The generate transport builds its own request, so
+  // it must still declare them or models write tool calls as plain text.
+  console.log("[pi-local] generate fallback sends pi's system prompt and tools")
+  requestCount = 0
+  providerUpgradeRequired = true
+  const generatePrint = await runPi(
+    [
+      "--no-extensions",
+      "-e",
+      EXT_PATH,
+      "-p",
+      "say mock token",
+      "--provider",
+      "commandcode",
+      "--model",
+      TEST_MODEL,
+    ],
+    30_000,
+  )
+  providerUpgradeRequired = false
+  assert.equal(generatePrint.code, 0, generatePrint.stderr)
+  assert.match(generatePrint.stdout, /mock-pi-ok/)
+  assert.equal(requestCount, 2)
+  assert.equal(lastRequestPath, "/alpha/generate")
+  const generateTools = lastRequestBody?.params?.tools
+  assert.ok(
+    Array.isArray(generateTools) && generateTools.some((tool) => tool.name === "read"),
+    `generate request must declare pi's tools, got ${JSON.stringify(generateTools)}`,
+  )
+  assert.ok(
+    typeof lastRequestBody?.params?.system === "string" && lastRequestBody.params.system.length > 0,
+    "generate request must carry pi's system prompt",
+  )
+  assert.ok(
+    (lastRequestBody?.params?.messages ?? []).every((message) => message.role !== "system"),
+    "system messages must not leak into the generate message list",
+  )
+
+  // pi resolves `/login` credentials, `--api-key`, and env keys through the
+  // provider's registered auth methods. Stored credentials and `--api-key`
+  // only reach the request when the provider keeps an API-key auth method
+  // next to OAuth, so every credential source is checked without an env key.
+  const authArgs = [
+    "--no-extensions",
+    "-e",
+    EXT_PATH,
+    "-p",
+    "say mock token",
+    "--provider",
+    "commandcode",
+    "--model",
+    TEST_MODEL,
+  ]
+  const noEnvKey = { COMMAND_CODE_API_KEY: undefined, COMMANDCODE_API_KEY: undefined }
+  const authPath = join(agentDir, "auth.json")
+
+  console.log("[pi-local] stored /login OAuth credential is used when no env key exists")
+  writeFileSync(
+    authPath,
+    JSON.stringify({
+      commandcode: {
+        type: "oauth",
+        access: "stored-oauth-token",
+        refresh: "stored-oauth-token",
+        expires: Date.now() + 24 * 60 * 60 * 1000,
+      },
+    }),
+  )
+  requestCount = 0
+  lastRequestHeaders = {}
+  const oauthPrint = await runPi(authArgs, { env: noEnvKey })
+  assert.equal(oauthPrint.code, 0, oauthPrint.stderr)
+  assert.match(oauthPrint.stdout, /mock-pi-ok/)
+  assert.equal(requestCount, 1)
+  assert.equal(lastRequestHeaders.authorization, "Bearer stored-oauth-token")
+
+  console.log("[pi-local] stored /login API key credential is used when no env key exists")
+  writeFileSync(
+    authPath,
+    JSON.stringify({ commandcode: { type: "api_key", key: "stored-api-key" } }),
+  )
+  requestCount = 0
+  lastRequestHeaders = {}
+  const apiKeyPrint = await runPi(authArgs, { env: noEnvKey })
+  assert.equal(apiKeyPrint.code, 0, apiKeyPrint.stderr)
+  assert.match(apiKeyPrint.stdout, /mock-pi-ok/)
+  assert.equal(requestCount, 1)
+  assert.equal(lastRequestHeaders.authorization, "Bearer stored-api-key")
+
+  console.log("[pi-local] --api-key is used when no env key or stored credential exists")
+  rmSync(authPath, { force: true })
+  requestCount = 0
+  lastRequestHeaders = {}
+  const cliKeyPrint = await runPi([...authArgs, "--api-key", "cli-key"], { env: noEnvKey })
+  assert.equal(cliKeyPrint.code, 0, cliKeyPrint.stderr)
+  assert.match(cliKeyPrint.stdout, /mock-pi-ok/)
+  assert.equal(requestCount, 1)
+  assert.equal(lastRequestHeaders.authorization, "Bearer cli-key")
+
+  console.log("[pi-local] no credential at all never sends the placeholder")
+  requestCount = 0
+  lastRequestHeaders = {}
+  const noKeyPrint = await runPi(authArgs, { env: noEnvKey })
+  assert.notEqual(noKeyPrint.code, 0)
+  assert.equal(requestCount, 0, JSON.stringify(lastRequestHeaders))
+  assert.doesNotMatch(noKeyPrint.stdout + noKeyPrint.stderr, /\$COMMAND_CODE_API_KEY/)
+
+  console.log("[pi-local] Responses endpoint for a model advertising /responses")
+  requestCount = 0
+  // Drop the shared models cache so this step performs a live refresh that
+  // includes the gated Responses mock model (earlier steps cached the
+  // 3-model catalog, where the model is unknown and falls back to completions).
+  rmSync(join(agentDir, "commandcode-models.json"), { force: true })
+  includeResponsesModel = true
+  const responsesPrint = await runPi(
+    [
+      "--no-extensions",
+      "-e",
+      EXT_PATH,
+      "-p",
+      "say mock token",
+      "--provider",
+      "commandcode",
+      "--model",
+      RESPONSES_TEST_MODEL,
+    ],
+    30_000,
+  )
+  assert.equal(responsesPrint.code, 0, responsesPrint.stderr)
+  assert.match(responsesPrint.stdout, /mock-pi-ok/)
+  assert.equal(requestCount, 1)
+  assert.equal(lastRequestPath, "/provider/v1/responses")
+  assert.equal(lastRequestBody?.model, RESPONSES_TEST_MODEL)
+  assert.equal(lastRequestBody?.stream, true)
+  assert.ok(Array.isArray(lastRequestBody?.input), "Responses request should use the input array")
+
+  console.log("[pi-local] Responses reasoning deltas stream before the item completes")
+  requestCount = 0
+  let releaseResponsesReasoningGate
+  responsesReasoningGate = new Promise((resolve) => {
+    releaseResponsesReasoningGate = resolve
+  })
+  const thinkingDeltas = []
+  let sawThinkingEndBeforeGate = false
+  let thinkingEndCount = 0
+  try {
+    const reasoningRpc = await runRpcQuery(
+      30_000,
+      "say mock token",
+      ["--thinking", "high"],
+      {},
+      {
+        model: RESPONSES_TEST_MODEL,
+        onEvent: (event) => {
+          if (event.type !== "message_update") return
+          const assistantEvent = event.assistantMessageEvent
+          if (assistantEvent?.type === "thinking_delta") {
+            thinkingDeltas.push(assistantEvent.delta)
+            if (thinkingDeltas.length === 2) releaseResponsesReasoningGate()
+          } else if (assistantEvent?.type === "thinking_end") {
+            thinkingEndCount += 1
+            if (thinkingDeltas.length < 2) sawThinkingEndBeforeGate = true
+          }
+        },
+      },
+    )
+    assert.equal(
+      reasoningRpc.ok,
+      true,
+      JSON.stringify(
+        {
+          stderr: reasoningRpc.stderr,
+          stdout: reasoningRpc.stdout,
+          events: reasoningRpc.events.slice(-10),
+        },
+        null,
+        2,
+      ),
+    )
+    assert.equal(sawThinkingEndBeforeGate, false)
+    assert.deepEqual(thinkingDeltas, ["We", " think"])
+    assert.equal(thinkingEndCount, 1)
+    const thinkingEnd = reasoningRpc.events.find(
+      (event) =>
+        event.type === "message_update" && event.assistantMessageEvent?.type === "thinking_end",
+    )
+    assert.equal(thinkingEnd?.assistantMessageEvent?.content, "We think")
+    const finalMessage = [...reasoningRpc.events]
+      .reverse()
+      .find((event) => event.type === "message_end" && event.message?.role === "assistant")
+    const thinkingBlock = finalMessage?.message?.content?.find((block) => block.type === "thinking")
+    assert.equal(thinkingBlock?.thinking, "We think")
+    assert.equal(
+      finalMessage?.message?.content?.some(
+        (block) => block.type === "text" && block.text.includes("mock-pi-ok"),
+      ),
+      true,
+    )
+    assert.equal(lastRequestPath, "/provider/v1/responses")
+    assert.equal(requestCount, 1)
+    assert.notEqual(finalMessage?.message?.stopReason, "error")
+  } finally {
+    releaseResponsesReasoningGate()
+    responsesReasoningGate = undefined
+  }
+
+  includeResponsesModel = false
 
   console.log("[pi-local] Claude request through Anthropic Messages endpoint")
   requestCount = 0
@@ -781,7 +1302,9 @@ try {
     images: [
       {
         type: "image",
-        data: "iVBORw0KGgo=",
+        // A decodable 1x1 PNG: pi 0.87+ resizes attachments and omits images
+        // it cannot decode, such as a bare PNG signature.
+        data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
         mimeType: "image/png",
       },
     ],
@@ -797,6 +1320,18 @@ try {
     JSON.stringify(imageContent),
   )
 
+  console.log("[pi-local] sibling extension streams through the pi-ai compat registry")
+  requestCount = 0
+  const compatCall = await runRpcCompatCall()
+  assert.equal(compatCall.message, "compat-call ok: mock-pi-ok", compatCall.stderr)
+  assert.equal(requestCount, 1)
+  assert.equal(lastRequestBody?.model, TEST_MODEL)
+  assert.ok(
+    typeof lastRequestHeaders.authorization === "string" &&
+      lastRequestHeaders.authorization.startsWith("Bearer "),
+    "compat call should send a bearer Authorization header",
+  )
+
   console.log("[pi-local] verify overflow normalization and compaction recovery")
   overflowMode = true
   overflowRequestCount = 0
@@ -806,9 +1341,21 @@ try {
   assert.equal(overflowRpc.sawCompactionRetry, true, JSON.stringify(overflowRpc))
   assert.equal(overflowRpc.stderrHasSecrets, false)
   overflowMode = false
-
-  console.log("[pi-local] PASS")
 } finally {
   await new Promise((resolve) => server.close(resolve))
-  rmSync(tempHome, { recursive: true, force: true })
+  // Children have closed; retain fresh removal attempts as a filesystem
+  // backstop because maxRetries behavior on ENOTEMPTY varies across Node versions.
+  let lastCleanupError
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    try {
+      rmSync(tempHome, { recursive: true, force: true })
+      lastCleanupError = undefined
+      break
+    } catch (error) {
+      lastCleanupError = error
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
+  if (lastCleanupError) throw lastCleanupError
 }
+console.log("[pi-local] PASS")

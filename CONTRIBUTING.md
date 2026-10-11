@@ -46,10 +46,26 @@ Run the transport-specific live tests with separate credentials:
 
 ```sh
 COMMANDCODE_E2E_GO_API_KEY_FILE=/path/to/go-key npm run test:e2e:live:go
+COMMANDCODE_E2E_GOAT_API_KEY_FILE=/path/to/goat-key npm run test:e2e:live:goat
 COMMANDCODE_E2E_PROVIDER_API_KEY_FILE=/path/to/provider-key npm run test:e2e:live:provider
 ```
 
-Use `npm run test:e2e:live:all` with both file variables to run them sequentially. Store the keys in a secret manager and export each one to a new mode-`0600` temporary file for the test; never add key files to the repository. The direct `COMMANDCODE_E2E_GO_API_KEY` and `COMMANDCODE_E2E_PROVIDER_API_KEY` variables are intended primarily for protected CI secrets.
+Use `npm run test:e2e:live:all` with the Go and GOAT file variables to run both subscription transports sequentially. Store keys in a secret manager and export each one to a new mode-`0600` temporary file for the test; never add key files to the repository. Direct `*_API_KEY` variables are intended primarily for protected CI secrets.
+
+### pi end-to-end
+
+`tests/test-pi-local.mjs` runs the extension inside a real `pi` binary against a mock Command Code API, including every credential source (`/login` OAuth and API-key credentials, `--api-key`, env keys). It skips locally when `pi` is not on `PATH`; CI installs pi and runs it as part of `npm test` with `PI_LOCAL_REQUIRED=1`. Point `PI_BIN` at another pi executable to test against a specific version.
+
+### Oh My Pi compatibility
+
+`tests/test-omp-compat.mjs` runs the extension inside a real `omp` binary against a mock Command Code API. It skips locally when `omp` is not on `PATH`; CI installs Oh My Pi and runs it as a required check with `OMP_COMPAT_REQUIRED=1`, so a change that only loads on pi fails CI instead of the next `omp plugin install`.
+
+To run it locally, point `OMP_BIN` at an omp executable (Oh My Pi needs Bun ≥ 1.3.14):
+
+```sh
+npm install -g @oh-my-pi/pi-coding-agent
+OMP_BIN="$(npm prefix -g)/bin/omp" node tests/test-omp-compat.mjs
+```
 
 Before opening a PR, run:
 
@@ -59,7 +75,19 @@ npm run format:check
 git diff --check
 ```
 
-For release and npm smoke-test steps, see [RELEASE.md](RELEASE.md).
+For release and npm smoke-test steps, see [RELEASE.md](RELEASE.md). Releases use a
+merged release PR followed by a `vX.Y.Z` (stable) or `vX.Y.Z-next.N` tag push; the
+release workflow is the only publishing path, including recovery, and publishes the
+tested tarball through npm Trusted Publishing (OIDC).
+The canonical repository's activation was verified with `0.7.3-next.0` on 2026-09-26;
+see the [activation record](RELEASE.md#activation-record). Setup changes and maintainer
+permissions remain separate owner tasks. `RELEASE.md` is the single release guide
+for maintainers and coding agents.
+
+Release-rule tests run as part of `npm test`, or separately with `npm run test:release`.
+To test a packed artifact with real Pi and OMP against mock APIs, run
+`npm run test:release-package -- /path/to/package.tgz`; both hosts and Bun are required.
+Validate workflow edits with `actionlint`.
 
 ## Pull request guidelines
 
@@ -81,7 +109,8 @@ Local extension smoke:
 pi --no-extensions -e ./index.ts --list-models commandcode
 ```
 
-Npm package smoke and isolated `/login` testing are documented in [RELEASE.md](RELEASE.md#test-the-npm-package-in-pi).
+Packed-package smoke testing is documented in [RELEASE.md](RELEASE.md#local-package-smoke-test).
+Use the isolated launchers above for a separately authorized manual `/login` test.
 
 ## Commit message rules
 

@@ -1,9 +1,10 @@
+import { createHash } from "node:crypto"
 import { existsSync, readFileSync } from "node:fs"
 import { homedir } from "node:os"
 import { join } from "node:path"
 
 import type { MessageLike, StopReason, ToolLike } from "./types.ts"
-import { toJsonSchema } from "./json-schema.ts"
+import { geminiSafeJsonSchema, toJsonSchema } from "./json-schema.ts"
 
 export { toJsonSchema } from "./json-schema.ts"
 
@@ -66,9 +67,8 @@ function imageContentError(role: string): Error {
 
 export function assertTextOnlyMessages(messages?: readonly MessageLike[]): void {
   for (const message of messages ?? []) {
-    if (imageParts(message.content).length > 0) {
-      const role = message.role === "toolResult" ? "tool results" : `${message.role} messages`
-      throw imageContentError(role)
+    if (message.role !== "toolResult" && imageParts(message.content).length > 0) {
+      throw imageContentError(`${message.role} messages`)
     }
   }
 }
@@ -107,6 +107,7 @@ export function getApiKey(
   } = {},
 ): string | undefined {
   const env = options.env ?? process.env
+  if (env.COMMAND_CODE_API_KEY) return env.COMMAND_CODE_API_KEY
   if (env.COMMANDCODE_API_KEY) return env.COMMANDCODE_API_KEY
 
   const home = options.homeDir?.() ?? homedir()
@@ -138,7 +139,58 @@ export function getApiKey(
   return undefined
 }
 
+// Hosts such as OMP may pass a literal env-var name as the "resolved" registry
+// key instead of the actual credential. Treat those as unresolved.
+export const COMMAND_CODE_PLACEHOLDER_KEYS = new Set([
+  "$COMMAND_CODE_API_KEY",
+  "COMMAND_CODE_API_KEY",
+  "$COMMANDCODE_API_KEY",
+  "COMMANDCODE_API_KEY",
+])
+
+function usableCommandCodeApiKey(value: string | undefined): string | undefined {
+  const trimmed = typeof value === "string" ? value.trim() : undefined
+  if (!trimmed) return undefined
+  if (COMMAND_CODE_PLACEHOLDER_KEYS.has(trimmed)) return undefined
+  return trimmed
+}
+
+/**
+ * Pick the real API key from a host registry value and/or the env/auth-file
+ * fallback, never returning a literal placeholder or an empty/whitespace value.
+ * Pure/testable.
+ */
+export function pickCommandCodeApiKey(
+  registryKey: string | undefined,
+  hostKey: string | undefined,
+): string | undefined {
+  return usableCommandCodeApiKey(registryKey) ?? usableCommandCodeApiKey(hostKey)
+}
+
+/**
+ * Replace a host-supplied placeholder (or missing key) with the configured
+ * fallback. Used for both registerProvider and the Provider API stream path.
+ */
+export function withResolvedCommandCodeApiKey<T extends { apiKey?: string }>(
+  options: T | undefined,
+  configuredKey: string | undefined,
+): T | { apiKey?: string } {
+  const apiKey = pickCommandCodeApiKey(options?.apiKey, configuredKey)
+  if (options && apiKey === options.apiKey) return options
+  return { ...options, apiKey }
+}
+
 export function textContent(message: { content?: unknown }): string {
+  if (typeof message.content === "string") return message.content
+  if (message.content === null || message.content === undefined) return ""
+  if (!Array.isArray(message.content)) {
+    try {
+      return JSON.stringify(message.content) ?? String(message.content)
+    } catch {
+      return String(message.content)
+    }
+  }
+
   return recordArray(message.content)
     .filter((part) => part.type === "text")
     .map((part) => stringValue(part.text) ?? "")
@@ -149,17 +201,102 @@ export function getEnvironmentInfo(): string {
   return `${process.platform}-${process.arch}, Node.js ${process.version}`
 }
 
-export function toolsToJson(tools?: readonly ToolLike[]): unknown[] {
+export function toolsToJson(tools?: readonly ToolLike[], modelId?: string): unknown[] {
   if (!tools) return []
-  return tools.map((tool) => ({
-    type: "function",
-    name: tool.name,
-    description: tool.description,
-    input_schema: tool.parameters ? toJsonSchema(tool.parameters) : {},
-  }))
+  const geminiSafe = modelId !== undefined && modelId.startsWith("google/gemini-")
+  return tools.map((tool) => {
+    const schema = tool.parameters ? toJsonSchema(tool.parameters) : {}
+    return {
+      type: "function",
+      name: tool.name,
+      description: tool.description,
+      input_schema: geminiSafe ? geminiSafeJsonSchema(schema) : schema,
+    }
+  })
 }
 
-function completeToolCallIds(messages?: readonly MessageLike[]): Set<string> {
+interface ToolCallState {
+  callIds: ReadonlySet<string>
+  resultIds: ReadonlySet<string>
+}
+
+/**
+ * Bound for tool-call ids on the `/alpha/generate` wire (#141).
+ *
+ * Hosts store Responses tool-call ids compounded as `<call_id>|<item_id>`
+ * (73 characters for the observed `call_<32hex>|fc_<32hex>` shape). The
+ * generate backend rejects `call_id` values longer than 64 characters with
+ * `400 input[N].call_id`, so compound ids must be shortened before sending.
+ * The mapping is deterministic per request and shared by calls and results,
+ * so pairing is preserved and distinct ids never collide.
+ */
+const GENERATE_TOOL_CALL_ID_LIMIT = 64
+
+function generateToolCallIdHash(value: string): string {
+  return createHash("sha256").update(value, "utf8").digest("hex").slice(0, 8)
+}
+
+function shortenGenerateToolCallId(value: string): string {
+  if (value.length <= GENERATE_TOOL_CALL_ID_LIMIT) return value
+  const suffix = generateToolCallIdHash(value)
+  const head = value.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+$/, "")
+  const keep = GENERATE_TOOL_CALL_ID_LIMIT - suffix.length - 1
+  const truncated = head.slice(0, Math.max(0, keep)).replace(/_+$/, "")
+  // Fall back to the raw hash when sanitizing leaves nothing usable.
+  return truncated ? `${truncated}_${suffix}` : suffix
+}
+
+/**
+ * Map every tool-call id referenced in this request to its generate-wire
+ * form. Short ids are reserved first and pass through unchanged; overlong
+ * ids are shortened deterministically, and on collision receive the next
+ * free `_<hash>` suffix so every distinct id still maps to a distinct value.
+ */
+function generateToolCallIdMap(messages?: readonly MessageLike[]): Map<string, string> {
+  const referenced = new Set<string>()
+  for (const message of messages ?? []) {
+    if (message.role === "assistant") {
+      for (const content of recordArray(message.content)) {
+        if (content.type === "toolCall") {
+          const id = stringValue(content.id)
+          if (id) referenced.add(id)
+        }
+      }
+    } else if (message.role === "toolResult" && message.toolCallId) {
+      referenced.add(message.toolCallId)
+    }
+  }
+
+  const used = new Set<string>()
+  const mapped = new Map<string, string>()
+  // Reserve existing short ids before any long id can claim their wire value.
+  for (const id of referenced) {
+    if (id.length <= GENERATE_TOOL_CALL_ID_LIMIT) {
+      mapped.set(id, id)
+      used.add(id)
+    }
+  }
+  for (const id of referenced) {
+    if (mapped.has(id)) continue
+    let candidate = shortenGenerateToolCallId(id)
+    if (used.has(candidate)) {
+      const base = candidate.replace(/_+$/, "")
+      let attempt = 0
+      do {
+        const suffix = generateToolCallIdHash(`${id}#${attempt}`)
+        const keep = GENERATE_TOOL_CALL_ID_LIMIT - suffix.length - 1
+        const head = base.slice(0, Math.max(0, keep)).replace(/_+$/, "")
+        candidate = head ? `${head}_${suffix}` : suffix
+        attempt += 1
+      } while (used.has(candidate))
+    }
+    mapped.set(id, candidate)
+    used.add(candidate)
+  }
+  return mapped
+}
+
+function toolCallState(messages?: readonly MessageLike[]): ToolCallState {
   const callIds = new Set<string>()
   const resultIds = new Set<string>()
 
@@ -171,12 +308,12 @@ function completeToolCallIds(messages?: readonly MessageLike[]): Set<string> {
           if (id) callIds.add(id)
         }
       }
-    } else if (message.role === "toolResult") {
-      if (message.toolCallId) resultIds.add(message.toolCallId)
+    } else if (message.role === "toolResult" && message.toolCallId) {
+      resultIds.add(message.toolCallId)
     }
   }
 
-  return new Set([...callIds].filter((id) => resultIds.has(id)))
+  return { callIds, resultIds }
 }
 
 export function messagesToCC(
@@ -187,53 +324,97 @@ export function messagesToCC(
   if (!allowImages) assertTextOnlyMessages(messages)
 
   const out: unknown[] = []
-  const pairedToolCallIds = completeToolCallIds(messages)
+  const { callIds, resultIds } = toolCallState(messages)
+  const wireIds = generateToolCallIdMap(messages)
+  const wireId = (id: string): string => wireIds.get(id) ?? id
 
-  for (const message of messages ?? []) {
-    if (message.role === "user") {
+  const rawMessages = messages ?? []
+  for (let i = 0; i < rawMessages.length; i++) {
+    const message = rawMessages[i]
+    if (message.role === "user" || message.role === "developer") {
+      // Hosts such as OMP steer the agent by injecting developer-role messages
+      // (advisor notes, reminders, nudges) mid-conversation. /alpha/generate
+      // only accepts user, assistant, and tool roles, so degrade the role to
+      // user instead of dropping the message. Content and chronological
+      // position are preserved; system-prompt hoisting would change semantics.
       out.push({
         role: "user",
         content: userContentToCommandCode(message.content, allowImages),
       })
     } else if (message.role === "assistant") {
       const parts: unknown[] = []
+      const missingResults: unknown[] = []
       for (const content of recordArray(message.content)) {
         if (content.type === "text") {
           parts.push({ type: "text", text: stringValue(content.text) ?? "" })
+        } else if (content.type === "thinking") {
+          // The official Command Code CLI replays prior assistant reasoning as
+          // `reasoning` parts (toWireMessages), and dropping it leaves the model
+          // unable to see its own earlier thinking on follow-up turns.
+          parts.push({ type: "reasoning", text: stringValue(content.thinking) ?? "" })
         } else if (content.type === "toolCall") {
-          const toolCallId = stringValue(content.id) ?? ""
-          if (!pairedToolCallIds.has(toolCallId)) continue
+          const rawToolCallId = stringValue(content.id) ?? ""
+          const toolName = stringValue(content.name) ?? ""
+          if (!rawToolCallId) continue
+          const toolCallId = wireId(rawToolCallId)
           parts.push({
             type: "tool-call",
             toolCallId,
-            toolName: stringValue(content.name) ?? "",
+            toolName,
             input: recordOrEmpty(content.arguments),
           })
+          if (!resultIds.has(rawToolCallId)) {
+            missingResults.push({
+              type: "tool-result",
+              toolCallId,
+              toolName,
+              output: {
+                type: "error-text",
+                value: "No result — the tool call did not complete (interrupted or lost).",
+              },
+            })
+          }
         }
       }
       if (parts.length > 0) out.push({ role: "assistant", content: parts })
+      if (missingResults.length > 0) out.push({ role: "tool", content: missingResults })
     } else if (message.role === "toolResult") {
-      if (!message.toolCallId || !pairedToolCallIds.has(message.toolCallId)) continue
-      out.push({
-        role: "tool",
-        content: [
-          {
-            type: "tool-result",
-            toolCallId: message.toolCallId,
-            toolName: message.toolName,
-            output: message.isError
-              ? { type: "error-text", value: textContent(message) }
-              : { type: "text", value: textContent(message) },
-          },
-        ],
-      })
+      const pendingImages: Record<string, string>[] = []
+      let j = i
+      for (; j < rawMessages.length && rawMessages[j].role === "toolResult"; j++) {
+        const toolMsg = rawMessages[j]
+        if (!toolMsg.toolCallId || !callIds.has(toolMsg.toolCallId)) continue
+        const images = imageParts(toolMsg.content)
+        const text = textContent(toolMsg)
+        const outputText =
+          text ||
+          (images.length > 0 && !allowImages
+            ? "[Image omitted: model does not support images]"
+            : "")
+        out.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: wireId(toolMsg.toolCallId),
+              toolName: toolMsg.toolName,
+              output: toolMsg.isError
+                ? { type: "error-text", value: outputText }
+                : { type: "text", value: outputText },
+            },
+          ],
+        })
 
-      const images = imageParts(message.content)
-      if (images.length > 0) {
-        if (!allowImages) throw imageContentError("tool results")
+        if (images.length > 0 && allowImages) {
+          pendingImages.push(...images.map(imageToCommandCode))
+        }
+      }
+      i = j - 1
+
+      if (pendingImages.length > 0) {
         out.push({
           role: "user",
-          content: images.map(imageToCommandCode),
+          content: pendingImages,
         })
       }
     }
